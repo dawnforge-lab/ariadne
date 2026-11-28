@@ -13,9 +13,9 @@ export { SLOW_MS } from "../thresholds.js";
  *
  * `structure.deep-page` used to be the fifth. It left for src/rules/query/
  * link-graph.ts in Phase 9, keeping the category so the report is unchanged:
- * the depth it reports is `pages.click_depth`, which a derivation writes AFTER
- * the page cursor has run, so a page rule could only ever read last run's value
- * or null.
+ * the depth it reports is `pages.click_depth`, which a derivation writes while
+ * the page cursor runs (the background link chain, 29e), so a page rule could
+ * only ever read last run's value, null, or this run's by luck of timing.
  */
 const CATEGORY = "technical";
 

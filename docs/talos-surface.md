@@ -27,6 +27,7 @@ two crawls can be diffed field by field.** Three tools and three routes are adde
   crawl not judged, or judged before 29c, it is absent and named in `notMeasured`.
 - **A thirteenth CSV view,** `anchors_by_target` (§12).
 - **The `crawl_rules` summary** gains `derivedMs`, the milliseconds each derivation took.
+- **The `crawl_rules` summary** gains `derivedWaitMs` (29e, additive): the milliseconds the run waited for the background link derivations, 0 when they had already finished.
 
 The ruleset moves to **0.28.0**
 (229 rules: 72 page / 140 query / 17 metric; 33 critical / 97 warning / 99 info, the

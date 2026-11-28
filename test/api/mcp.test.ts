@@ -1442,7 +1442,7 @@ describe("crawl_rules", () => {
     const rules = (await client.listTools()).tools.find((t) => t.name === "crawl_rules");
     const rulesDescription = rules?.description ?? "";
     expect(Object.keys(summary).sort()).toEqual([
-      "byMetric", "byRule", "derived", "derivedMs", "findings", "metrics", "pagesScanned",
+      "byMetric", "byRule", "derived", "derivedMs", "derivedWaitMs", "findings", "metrics", "pagesScanned",
     ]);
     for (const field of Object.keys(summary)) {
       expect(rulesDescription, `crawl_rules does not name ${field}`).toContain(field);

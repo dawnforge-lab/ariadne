@@ -1153,6 +1153,11 @@ const KINDS = ["page", "query", "metric"] as const satisfies readonly AnyRule["k
 //        partition member). `links.only-from-non-indexable` and
 //        `links.anchors-generic-only` stay HTML-only.
 //        Rule count unchanged: 229 (72 page / 140 query / 17 metric).
+//        Phase 29e, no version bump: `RuleMeta.readsLinkDerivations` declares the
+//        query rules that read the background link chain's columns
+//        (`structure.deep-page`, `links.high-outlinks`, `links.anchors-generic-only`),
+//        and the runner runs them after the one wait for the chain. Ordering only:
+//        no rule's SQL, finding, metric or copy changes, so the version stays 0.29.0.
 export const RULESET_VERSION = "0.29.0";
 
 /**
@@ -1252,6 +1257,15 @@ export function defineRule<T extends AnyRule>(
   // A rule that does not run on a list crawl cannot also run on it partially.
   if (rule.listPartial === true && (rule.needsSpider === true || rule.needsSitemaps === true))
     fail("listPartial is refused beside needsSpider / needsSitemaps: a rule either runs on a list crawl or does not");
+  // The link chain's readers (29e) are query rules: only that phase is split
+  // around the wait.
+  if (rule.readsLinkDerivations !== undefined) {
+    if (rule.readsLinkDerivations !== true) fail("readsLinkDerivations, when present, must be true");
+    if (rule.kind === "page")
+      fail("readsLinkDerivations is refused on a page rule: a page rule runs before the chain finishes");
+    if (rule.kind === "metric")
+      fail("readsLinkDerivations is refused on a metric rule: the metric phase always runs after the chain");
+  }
   validateColumns(rule, fail);
   validateTable(rule, fail);
   return attachTriage(rule, triage, fail) as T;

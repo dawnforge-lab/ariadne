@@ -620,28 +620,38 @@ describe("runRules against the database", () => {
     const issued = analyzeStatements.map(tablesOf);
     const perTable = (table: string) => issued.filter((tables) => tables.includes(table)).length;
 
-    // Exactly two statements per run: the top-of-run one over every table a
-    // rule reads, and the one across the derivation seam.
-    expect(issued).toHaveLength(2);
+    // Exactly three statements per run: the top-of-run one over every table a
+    // rule reads, the one across the foreground derivation seam, and `pages`
+    // alone once the run has waited for the background link chain (29e).
+    expect(issued).toHaveLength(3);
     // Once per run, at the top, before the first rule reads them. `render_a11y`
     // (Phase 29b) is read by the accessibility rules and written only by the
     // render pass, never by a derivation, so once is enough.
     for (const table of ["links", "sitemap_urls", "issues", "sitemap_hreflang", "render_a11y"]) {
       expect(perTable(table), `${table}: once per run`).toBe(1);
     }
-    // Twice per run for the three tables the derivation phase rewrites
+    // Twice per run for the three tables the foreground derivations rewrite
     // mid-run: once at the top (where, on a crawl's first run, `url_params` is
     // still EMPTY and the planner is taught exactly that) and once across the
     // derivation seam, before the query rules and the metrics that read them.
-    // `pages` is in this list for the same reason one level down — its
-    // `click_depth` column is entirely null when the top-of-run statement
-    // samples it, and `structure.click-depth-distribution` groups by it.
     // `hreflang` gains its `source = 'sitemap'` rows across the seam
     // (`deriveSitemapHreflang`).
-    for (const table of ["pages", "url_params", "structured_data", "hreflang"]) {
+    for (const table of ["url_params", "structured_data", "hreflang"]) {
       expect(perTable(table), `${table}: twice per run`).toBe(2);
+      expect(issued[1], `${table}: across the derivation seam`).toContain(table);
     }
-    // `metrics` is deliberately absent from both statements: no rule reads it,
+    // `pages` is twice for the same reason one level down — the link chain
+    // rewrites its `click_depth` and link columns, entirely null when the
+    // top-of-run statement samples them on a crawl's first run, and
+    // `structure.click-depth-distribution` groups by one. But the chain runs in
+    // the background (29e) and may still be writing at the derivation seam, so
+    // `pages` is no longer in that statement: it is analyzed on its own after
+    // the wait, before the deferred query rules and the metric phase.
+    expect(perTable("pages"), "pages: twice per run").toBe(2);
+    expect(issued[0], "pages: at the top").toContain("pages");
+    expect(issued[1], "pages: not across the seam, the chain may be writing").not.toContain("pages");
+    expect(issued[2], "pages: alone, after the wait").toEqual(["pages"]);
+    // `metrics` is deliberately absent from every statement: no rule reads it,
     // the metric phase only writes it.
     expect(perTable("metrics"), "metrics: no rule reads it").toBe(0);
   });
