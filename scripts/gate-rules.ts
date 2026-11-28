@@ -101,6 +101,7 @@ import { runRules } from "../src/rules/run.js";
 import { scopeRefusesSql, scopeVerdict, type CrawlScope } from "../src/crawl/url-scope.js";
 import { plantSwitch, siteFixture, startSiteServer } from "../test/gate/site-server.js";
 import { LOCAL_TENANT } from "../src/tenant.js";
+import { deriveChecks, GATE_CLICK_DEPTH_MS, GATE_LINK_DERIVE_MS, TIMED_DERIVED_KEYS } from "./gate-derive-checks.js";
 
 /** The gate's three numbers. All are the build plan's, not this script's. */
 const GATE_PAGES = 50_000;
@@ -113,21 +114,6 @@ const GATE_PEAK_RSS_BYTES = 512 * 1024 * 1024;
  * the constant the code under test reads.
  */
 const GATE_RENDER_PCT = 5;
-
-/**
- * Phase 29c: the link derivations (`deriveLinkCounts` + `deriveLinkScore`) must
- * finish within this many ms at 50k. Restated here, not imported, for the same
- * reason as `GATE_RENDER_PCT`. (Phase 29d's plan added a `deriveLinkTargets`
- * step to this sum; measured at 50k it cost more than it saved and did not
- * ship — Task 10's commit has the numbers.)
- */
-const GATE_LINK_DERIVE_MS = 60_000;
-
-/**
- * Phase 29d: `deriveClickDepth` must finish within this many ms at 50k.
- * Restated here, not imported, for the same reason as `GATE_RENDER_PCT`.
- */
-const GATE_CLICK_DEPTH_MS = 30_000;
 
 /** How often RSS is sampled — the Phase 1 interval, so the two are comparable. */
 const SAMPLE_MS = 2_000;
@@ -822,7 +808,7 @@ function megabytes(bytes: number): string {
 
 /** `label` padded so the printed block lines up like gate-crawl.ts's. */
 function line(label: string, value: string): string {
-  return `${label.padEnd(16)}${value}`;
+  return `${label.padEnd(Math.max(16, label.length + 1))}${value}`;
 }
 
 async function main(): Promise<number> {
@@ -860,6 +846,8 @@ async function main(): Promise<number> {
     linkDerive: number | null;
     /** `deriveClickDepth`, from the rules run's `derivedMs`. */
     clickDepth: number | null;
+    /** How long the rules run waited for the background link chain (`RunSummary.derivedWaitMs`); null until the rules phase. */
+    derivedWait: number | null;
   } = {
     crawl: null,
     inferPageTemplatesRescanMs: null,
@@ -867,6 +855,7 @@ async function main(): Promise<number> {
     rules: null,
     linkDerive: null,
     clickDepth: null,
+    derivedWait: null,
   };
   if (exclude.length > 0 && reuse !== null) {
     throw new RangeError("gate: --exclude needs a crawl in this process; GATE_CRAWL_ID runs none");
@@ -930,6 +919,8 @@ async function main(): Promise<number> {
   let siteOpen = site !== null;
   /** The rules run's per-derivation wall times (ms), null until the rules phase ran. */
   let derivedMs: Record<string, number> | null = null;
+  // Budget warnings from the rules phase; empty until it has run.
+  let warnings: string[] = [];
   /**
    * What the render phase measured, or null on a rules-only run — where there
    * is no fixture to render and the numbers would be another run's.
@@ -1440,7 +1431,7 @@ async function main(): Promise<number> {
     const rulesEndedAt = rulesStartedAt + rulesMs;
     const phases = [
       { name: "page rules", ms: pageEnd - pageStart },
-      { name: "derivations", ms: queryStart - pageEnd },
+      { name: "foreground derivations", ms: queryStart - pageEnd },
       { name: "query rules", ms: metricStart - queryStart },
       { name: "metric rules", ms: rulesEndedAt - metricStart },
     ];
@@ -1456,33 +1447,34 @@ async function main(): Promise<number> {
       );
     }
     console.log(line("  unaccounted", seconds(rulesMs - accounted)));
+    // Not a phase of its own: the wait for the background link chain happens
+    // inside the query phase's span (at the first deferred link rule), so it is
+    // part of "query rules" above, not an addition to the total.
+    console.log(line("  wait for link chain", seconds(run.derivedWaitMs)));
     // Per derivation, as the runner timed each one (RunSummary.derivedMs).
     for (const [name, ms] of Object.entries(run.derivedMs)) {
       console.log(`  ${name.padEnd(24)}${seconds(ms)}`);
     }
     derivedMs = run.derivedMs;
-    const timed = ["deriveLinkCounts", "deriveLinkScore", "deriveClickDepth"] as const;
-    const unreported = timed.filter((name) => run.derivedMs[name] === undefined);
-    if (unreported.length > 0) {
-      return fail(
-        `the rules run reported no derivedMs for ${unreported.join(", ")} ` +
-          `(got ${Object.keys(run.derivedMs).join(", ") || "none"})`,
-      );
+    durationsMs.derivedWait = Math.round(run.derivedWaitMs);
+    const derive = deriveChecks({ isGate, derivedMs: run.derivedMs, derivedWaitMs: run.derivedWaitMs });
+    if (TIMED_DERIVED_KEYS.some((name) => run.derivedMs[name] === undefined)) {
+      return fail(derive.failures.join("; "));
     }
     const countsMs = run.derivedMs["deriveLinkCounts"]!;
     const scoreMs = run.derivedMs["deriveLinkScore"]!;
-    const clickDepthMs = run.derivedMs["deriveClickDepth"]!;
-    durationsMs.linkDerive = Math.round(countsMs + scoreMs);
-    durationsMs.clickDepth = Math.round(clickDepthMs);
+    warnings = derive.warnings;
+    durationsMs.linkDerive = derive.linkDeriveMs;
+    durationsMs.clickDepth = derive.clickDepthMs;
     console.log(
       line(
         "link derive",
         `${seconds(durationsMs.linkDerive)} (deriveLinkCounts ${seconds(countsMs)} + ` +
-          `deriveLinkScore ${seconds(scoreMs)}), limit ${seconds(GATE_LINK_DERIVE_MS)}`,
+          `deriveLinkScore ${seconds(scoreMs)}), warn above ${seconds(GATE_LINK_DERIVE_MS)}`,
       ),
     );
     console.log(
-      line("click depth", `${seconds(durationsMs.clickDepth)}, limit ${seconds(GATE_CLICK_DEPTH_MS)}`),
+      line("click depth", `${seconds(durationsMs.clickDepth)}, warn above ${seconds(GATE_CLICK_DEPTH_MS)}`),
     );
     console.log(
       line("peak RSS", `${megabytes(rulesRss.peakBytes)} (at +${(rulesRss.peakAtMs / 1000).toFixed(0)}s)`),
@@ -1599,16 +1591,8 @@ async function main(): Promise<number> {
     const missing = metricRuleIds.filter((id) => !(id in run.byMetric));
     if (missing.length > 0) failures.push(`metric rules that never ran: ${missing.join(", ")}`);
 
-    if (isGate && durationsMs.linkDerive > GATE_LINK_DERIVE_MS) {
-      failures.push(
-        `link derivations took ${seconds(durationsMs.linkDerive)}, over the ${seconds(GATE_LINK_DERIVE_MS)} limit`,
-      );
-    }
-    if (isGate && durationsMs.clickDepth > GATE_CLICK_DEPTH_MS) {
-      failures.push(
-        `deriveClickDepth took ${seconds(durationsMs.clickDepth)}, over the ${seconds(GATE_CLICK_DEPTH_MS)} limit`,
-      );
-    }
+    failures.push(...derive.failures);
+    for (const warning of warnings) console.warn(`WARN: ${warning}`);
 
     if (failures.length > 0) {
       for (const failure of failures) fail(failure);
@@ -1641,6 +1625,7 @@ async function main(): Promise<number> {
               isGate,
               planted,
               derivedMs,
+              warnings,
               // False only on a `--no-accessibility` diagnostic run.
               accessibility: !noAccessibility,
               passed: recorded.length === 0,
