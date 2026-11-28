@@ -249,6 +249,17 @@ function accessibilityOff(): boolean {
 }
 
 /**
+ * `--stop-before-rules` (Phase 29e): crawl and render, write `--json-out`, and
+ * exit 0 before the rules phase. The crawl stays unjudged so a database holding
+ * it can serve as a template: each timed rules run then judges a fresh copy
+ * (scripts/gate-first-judgement.ts). NOT the gate. Combining it with
+ * `GATE_CRAWL_ID` throws: a reused crawl has no crawl phase to stop after.
+ */
+function stopBeforeRules(): boolean {
+  return process.argv.slice(2).includes("--stop-before-rules");
+}
+
+/**
  * `--json-out <path>` (Phase 28c): write the run's result as JSON — on success
  * and on failure — for the CI workflow to read and upload. Null when the flag
  * is absent. A flag with no path after it throws (no fallback to "no file").
@@ -822,7 +833,8 @@ async function main(): Promise<number> {
   // A run without axe is a diagnostic: the gate's render phase includes it.
   // A planted run (GATE_PLANT=1, Phase 29c) serves a different site: never the gate.
   const planted = plantSwitch();
-  const isGate = pages === GATE_PAGES && reuse === null && !noAccessibility && !planted;
+  const stopEarly = stopBeforeRules();
+  const isGate = pages === GATE_PAGES && reuse === null && !noAccessibility && !planted && !stopEarly;
   const exclude = excludePatterns();
   const jsonOut = jsonOutPath();
   /** Every failure the run recorded, for the exit code and for `--json-out`. */
@@ -862,12 +874,17 @@ async function main(): Promise<number> {
   if (planted && exclude.length > 0) {
     throw new RangeError("gate: --exclude and GATE_PLANT=1 cannot combine; the exclude census assumes the plain site");
   }
+  if (stopEarly && reuse !== null) {
+    throw new RangeError("gate: --stop-before-rules needs a crawl in this process; GATE_CRAWL_ID runs none, so there is nothing to stop before");
+  }
   if (noAccessibility && reuse !== null) {
     throw new RangeError("gate: --no-accessibility needs a render pass in this process; GATE_CRAWL_ID runs none");
   }
   const scope: CrawlScope = { exclude, include: [] };
 
-  if (reuse !== null) {
+  if (stopEarly) {
+    console.log("STOP BEFORE RULES — NOT the gate (the crawl is kept unjudged for template copies)");
+  } else if (reuse !== null) {
     console.log(`RULES-ONLY RUN over crawl ${reuse} — NOT the gate (no crawl in this process).`);
   } else if (noAccessibility) {
     console.log(
@@ -928,6 +945,8 @@ async function main(): Promise<number> {
   let renderPeakBytes: number | null = null;
   /** The rules phase's own peak; null until that phase ends. */
   let rulesPeakBytes: number | null = null;
+  /** The crawl this process judged or kept, for `--json-out`; null until it is known. */
+  let reportedCrawlId: string | null = null;
 
   try {
     let crawlId: string;
@@ -1370,6 +1389,17 @@ async function main(): Promise<number> {
       console.log(line("fixture", "closed — the rule pass has no site to fetch from"));
     }
 
+    reportedCrawlId = crawlId;
+    if (stopEarly) {
+      console.log("");
+      console.log(line("crawl id", crawlId));
+      console.log(
+        `STOP BEFORE RULES — NOT the gate: crawl ${crawlId} is kept unjudged; copy its database with ` +
+          "`create database … template …` for each timed rules run.",
+      );
+      return 0;
+    }
+
     const pageRows = await countRows(db, "pages", crawlId);
     const linkRows = await countRows(db, "links", crawlId);
     console.log(line("pages rows", pageRows.toLocaleString()));
@@ -1606,6 +1636,7 @@ async function main(): Promise<number> {
           `${JSON.stringify(
             {
               node: process.version,
+              crawlId: reportedCrawlId,
               pages,
               isGate,
               planted,
