@@ -117,9 +117,10 @@ export type Derivation = (db: Db, crawlId: string) => Promise<Record<string, num
  * idempotent over the crawl it is given — `deriveUrlParams` rebuilds its
  * inventory table, `deriveSchemaValidation` recomputes the column it fills,
  * `deriveClickDepth` clears its column for the crawl before it searches, the
- * link counts and the link score recompute their columns for the crawl, and `deriveSitemapHreflang` replaces the crawl's `source = 'sitemap'`
- * hreflang rows in one statement — so a re-run over the same crawl leaves
- * exactly what the first run left.
+ * link counts and the link score recompute their columns for the crawl, and
+ * `deriveSitemapHreflang` replaces the crawl's `source = 'sitemap'` hreflang
+ * rows in one statement — so a re-run over the same crawl leaves exactly what
+ * the first run left.
  *
  * THE FOREGROUND THREE write `url_params`, `structured_data` and `hreflang`,
  * and none of them writes `pages`. They read `pages`, `structured_data`, and
@@ -143,13 +144,26 @@ const foregroundDerivations: readonly Derivation[] = [
  * written twice. It writes no column and counts nothing, so it returns `{}`.
  *
  * WHY IT EXISTS. The three derivations rewrite most of `pages` (click depth,
- * link counts, link score), which leaves the table full of dead row versions and
- * its statistics describing the columns as they were before. Measured at the
- * gate, the first-judgement run then paid for it in the near-duplicate rule,
- * the one query rule that reads `pages` hard: the planner chose badly on the
- * bloated, stale table and the run lost the time the chain had saved. The
- * vacuum removes the dead versions and takes fresh statistics in one pass, and
- * it replaces the `ANALYZE pages` the run used to take after the wait.
+ * link counts, link score), which leaves the table full of dead row versions
+ * and its statistics describing the columns as they were before. The
+ * investigation measured `content.near-duplicate`, the one query rule that
+ * reads `pages` hard, at 255 s instead of 91 s in 1 of 3 branch runs: its
+ * band-index bitmap scans visited the dead row versions `deriveLinkScore` left
+ * before autovacuum reached `pages`. That is an execution cost, not a bad
+ * plan. The vacuum removes the dead versions and takes fresh statistics in one
+ * pass, and it replaces the `ANALYZE pages` the run used to take after the
+ * wait.
+ *
+ * WHAT IT REMOVES. Only row versions no open snapshot can still see. A
+ * foreground statement of this run that began before `deriveLinkScore`
+ * committed and is still running, or another run's long derivation
+ * transaction, keeps those versions "recently dead", and the vacuum then
+ * leaves them. So the near-duplicate timing risk is reduced, not removed; the
+ * evidence is three branch runs (gate doc §4.3 and the investigation).
+ *
+ * ITS COST. The heap pass is bounded by the visibility map, but the index pass
+ * scans every index of `pages` in full (20 on the dev database), and in
+ * production those indexes cover every crawl; see the gate doc, §6 and §8.
  *
  * WHY IN THE CHAIN. Two reasons. It must follow the last write to `pages`, and
  * the chain is the one place that knows when that is. And it should be hidden
@@ -161,12 +175,17 @@ const foregroundDerivations: readonly Derivation[] = [
  * shared memory segment". `PARALLEL 0` keeps it in one process, which for one
  * table is no slower in any way the gate can see.
  *
- * THE LOCK. VACUUM takes `ShareUpdateExclusiveLock` on `pages`. That conflicts
- * with another VACUUM or ANALYZE of `pages` and with nothing else, so a
- * concurrent run's own ANALYZE or vacuum waits its turn, and reads and writes
- * (including the next crawl's inserts and this run's rules) carry on. There is
- * no cycle: the vacuum holds no other lock and waits for none while it holds
- * this one.
+ * THE LOCK. VACUUM takes `ShareUpdateExclusiveLock` on `pages`. That does not
+ * block reads or writes (SELECT, INSERT, UPDATE, DELETE), so the next crawl's
+ * inserts and this run's rules carry on. It does conflict with another VACUUM
+ * or ANALYZE of `pages` (a concurrent run's top-of-run ANALYZE, or its own
+ * vacuum, waits), with CREATE INDEX (plain and CONCURRENTLY), CREATE TRIGGER,
+ * many ALTER TABLE forms, and anything stronger (TRUNCATE, DROP, VACUUM FULL,
+ * CLUSTER, REINDEX). So a migration touching `pages` waits for the vacuum, and
+ * readers queued behind that migration wait too. VACUUM's truncation step
+ * tries `AccessExclusiveLock` conditionally and never waits for it. There is
+ * no lock cycle: neither the vacuum nor ANALYZE needs a pool client from this
+ * process to finish.
  *
  * VACUUM cannot run inside a transaction block, so it goes through `db.execute`
  * on the pool and never through `db.transaction`. No catch: a failed vacuum

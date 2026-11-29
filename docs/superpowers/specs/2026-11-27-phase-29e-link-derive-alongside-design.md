@@ -313,3 +313,15 @@ The owner's rulings ("44 s + vacuum"):
      392 s with `content.near-duplicate` at 92 s.
    - The cost, as the owner accepted it: one `VACUUM` of the whole `pages` table per rules run.
      It scans only the blocks that changed, but in production that table holds every crawl.
+   - **Corrected after the final review (2026-11-29):** the cost above is understated. The heap
+     pass is bounded by the visibility map (only blocks with changes), but the index pass scans
+     every index of `pages` in full: 20 indexes, including the primary key, on the dev database,
+     and in production they cover every crawl. The derived columns are not indexed, yet most of
+     the chain's updates cannot be HOT, so index entries are created; Postgres skips the index
+     pass only when fewer than about 2% of heap pages have dead items. Concurrent rules runs
+     serialize on the lock: a second run's top-of-run `ANALYZE pages, ...` and its own vacuum wait
+     for the first run's vacuum. On a small crawl in a large shared `pages` table the foreground
+     may be too short to hide the vacuum; the wait then shows in `derivedWaitMs`, and that crawl's
+     first judgement can be slower than on main. The gate measured only single-crawl databases
+     (template copies), which cannot show any of this; before multi-tenant use, measure
+     `vacuumPages` on a `pages` table holding several crawls. Awaiting the owner's re-confirmation.

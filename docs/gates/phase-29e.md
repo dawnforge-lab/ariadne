@@ -131,7 +131,7 @@ Here the branch side was a checkout at `0854c38`, which had the tooling only and
 - **The owner's ruling: "44 s + vacuum".**
   - The bar is 40 s.
   - The chain ends with `VACUUM (ANALYZE, PARALLEL 0) pages`, which replaces the post-wait `ANALYZE pages`.
-  - The cost was accepted: one vacuum of the whole `pages` table per rules run, which scans only the blocks that changed.
+  - The cost was accepted as "one vacuum of the whole `pages` table per rules run, which scans only the blocks that changed". **Corrected after the final review (2026-11-29), awaiting the owner's re-confirmation:** the heap pass is bounded by the visibility map, but the index pass scans every index of `pages` in full (20 indexes, including the primary key, on the dev database; in production they cover every crawl). The derived columns are not indexed, yet most of the chain's updates cannot be HOT, so index entries are created; Postgres skips the index pass only when fewer than about 2% of heap pages have dead items. Concurrent rules runs serialize on the lock (a second run's top-of-run `ANALYZE pages, ...` and its own vacuum wait for the first run's vacuum). On a small crawl in a large shared `pages` table the foreground may be too short to hide the vacuum, so the wait shows in `derivedWaitMs` and that crawl's first judgement can be slower than on main. The gate measured only single-crawl databases (template copies), which cannot show any of this.
 
 ## 7. Ordering audit (design: moving three rules must change no output)
 
@@ -145,7 +145,10 @@ truncation note (§8).
 - **Errors that carry a `cause`** are summarised only by their first line in the job row (`src/worker/jobs.ts`) and in the API log (`error.stack`). A combined foreground-and-chain failure names both in its first line, as the design requires. Walking `cause` is not done, and the same gap applies to today's `derivation 'X' threw` (design, Failures).
 - **The link-derive warning:** 66.8 s at 50k when run alongside. It is a warning by design, and its cost is hidden (the wait is 0).
 - **`truncationNote` reads one row with `limit 1` and no `order by`** (§7).
-- **Each rules run vacuums the whole `pages` table** (§6). At multi-tenant scale, watch its time in `derivedMs.vacuumPages`.
+- **Each rules run vacuums `pages`, and the index pass reads all 20 of its indexes in full** (§6). The heap pass is bounded by the visibility map; the index pass is not. Concurrent runs serialize on the vacuum's lock, and a small crawl in a large shared table may not hide it (the wait shows in `derivedWaitMs`). Before multi-tenant use, measure `vacuumPages` on a `pages` table holding several crawls; watch `derivedMs.vacuumPages` and `derivedWaitMs`.
+- **M-5, the role must own `pages`.** VACUUM and ANALYZE silently skip a table the connecting role does not own (PG16 issues a WARNING, which node-postgres discards). The vacuum is now the only statistics refresh after the derived-column writes. A startup check is the follow-up.
+- **M-6, pool clients.** A rules run now holds up to 2 pool clients (of `max: 10`), so 5 concurrent `crawl_rules` saturate the API pool. Heartbeats share that pool with `deadAfter` 60 s, so a long-starved heartbeat could get a live rules job reaped. A pre-existing risk, made likelier; follow-up.
+- **Recommendation, not implemented:** a dead-tuple signal after the vacuum, so its effect is visible.
 - **Gate databases and checkouts kept until the owner says otherwise:**
   - databases `ariadne_gate29e`, `ariadne_gate29e_base` and `ariadne_gate29e_smoke`;
   - worktrees `<scratchpad>/main-b27996d` and `<scratchpad>/tools-0854c38`.

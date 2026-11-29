@@ -134,6 +134,29 @@ describe("the rules that read the background link chain", () => {
     expect(readers).toEqual(new Set(["link-graph.ts", "link-hygiene.ts"]));
   });
 
+  it("no other src/rules module reads a link-derived column", () => {
+    // The files that may mention a link-derived column, and why: the three
+    // derivations write them; metric rules always run after the chain; run.ts
+    // owns the list and the wait; registry/ and thresholds.ts only name them in
+    // copy and config; the two query files are pinned by the test above.
+    const allowed = (f: string): boolean =>
+      [
+        "src/rules/derive/click-depth.ts",
+        "src/rules/derive/link-counts.ts",
+        "src/rules/derive/link-score.ts",
+        "src/rules/run.ts",
+        "src/rules/thresholds.ts",
+        "src/rules/query/link-graph.ts",
+        "src/rules/query/link-hygiene.ts",
+      ].includes(f) ||
+      f.startsWith("src/rules/metric/") ||
+      f.startsWith("src/rules/registry/");
+    const files = tsFiles("src/rules");
+    expect(files.length).toBeGreaterThan(20);
+    const offenders = files.filter((f) => !allowed(f)).flatMap(derivedReads);
+    expect(offenders).toEqual([]);
+  });
+
   it("defineRule refuses readsLinkDerivations on a page rule and on a metric rule, and any value but true", () => {
     const registry = buildRegistry();
     const page = registry.byKind("page")[0] as PageRule;

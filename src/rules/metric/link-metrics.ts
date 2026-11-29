@@ -542,7 +542,8 @@ export const linkMetrics: MetricRule[] = [
 
   // CLICK depth, and the metric CHECK-31 has always meant: the shortest chain of
   // internal links from the home page, computed by `deriveClickDepth` in the
-  // derivation phase and read here off `pages.click_depth`.
+  // background chain and read here off `pages.click_depth`; the metric phase runs
+  // after the run has waited for that chain.
   //
   // The cohort is the same as every metric's, so this table sits beside the
   // inlink table over one set of pages — and the shape is the same eight numbers

@@ -815,7 +815,9 @@ and metrics written. It answers the run summary:
 is the metric rows and `byMetric` breaks those down, naming **every** metric rule that
 ran, so a zero there means "this rule removed the crawl's previous answer" and an
 absent key means it never ran. `derivedMs` is the wall time in milliseconds of each
-derivation, keyed by derivation name. `derivedWaitMs` is the milliseconds the run waited
+derivation, keyed by derivation name; it also carries `vacuumPages`, the background
+chain's closing `VACUUM (ANALYZE, PARALLEL 0) pages`, which is not a derivation (a reader
+summing `derivedMs` should know it is included). `derivedWaitMs` is the milliseconds the run waited
 for the background link derivations, 0 when they had already finished. `derived` counts what the derivations wrote, keyed
 `<derivation>.<count>`. Two of them are structured-data counts: deriveSchemaValidation.blocks
 is the blocks validated, and deriveSchemaValidation.orphanBlocks is the structured-data rows

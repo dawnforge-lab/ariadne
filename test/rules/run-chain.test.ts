@@ -481,20 +481,20 @@ describe("runRules with the link chain in the background", () => {
     ).toEqual([]);
 
     const gate = held();
-    let settled = false;
     let releasedAt = Number.POSITIVE_INFINITY;
-    const run = runRules(db, crawlId, registry, {}, {
+    const summary = await runRules(db, crawlId, registry, {}, {
       holdChain: gate.promise,
       atWait: async () => {
-        await sleep(100);
-        expect(settled).toBe(false);
-        releasedAt = performance.now();
-        gate.release();
+        // Released in a finally, so nothing added here can leave the chain held
+        // and the test hanging until its timeout.
+        try {
+          await sleep(100);
+        } finally {
+          releasedAt = performance.now();
+          gate.release();
+        }
       },
-    }).finally(() => {
-      settled = true;
     });
-    const summary = await run;
     const resolvedAt = performance.now();
 
     expect(resolvedAt).toBeGreaterThan(releasedAt);
