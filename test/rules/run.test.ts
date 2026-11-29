@@ -577,7 +577,7 @@ describe("runRules against the database", () => {
   // test intermittently. A retry loop papered over that; it is gone, because
   // a per-call recording has no other writer to race with. No production seam:
   // the wrapper is a Proxy over the same Db, and `runRules` is unchanged.
-  it("analyzes every table the rules read, and the derivation-fed tables twice", async () => {
+  it("analyzes every table the rules read, and vacuums pages once, at the end of the chain", async () => {
     const crawlId = await newCrawl();
     const listing = mkRow(crawlId, "/list?colour=red", { depth: 0, discoveredVia: "seed" });
     await db.insert(pages).values([listing]);
@@ -594,6 +594,7 @@ describe("runRules against the database", () => {
     // Every ANALYZE this run executes through `execute`, rendered to text.
     const dialect = new PgDialect();
     const analyzeStatements: string[] = [];
+    const vacuumStatements: string[] = [];
     const recording = new Proxy(db, {
       get(target, prop, receiver) {
         const value = Reflect.get(target, prop, receiver);
@@ -602,6 +603,7 @@ describe("runRules against the database", () => {
           return (query: SQL) => {
             const text = dialect.sqlToQuery(query).sql;
             if (/^\s*analyze\b/i.test(text)) analyzeStatements.push(text);
+            if (/^\s*vacuum\b/i.test(text)) vacuumStatements.push(text.replace(/\s+/g, " ").trim());
             return value.call(target, query);
           };
         }
@@ -620,10 +622,12 @@ describe("runRules against the database", () => {
     const issued = analyzeStatements.map(tablesOf);
     const perTable = (table: string) => issued.filter((tables) => tables.includes(table)).length;
 
-    // Exactly three statements per run: the top-of-run one over every table a
-    // rule reads, the one across the foreground derivation seam, and `pages`
-    // alone once the run has waited for the background link chain (29e).
-    expect(issued).toHaveLength(3);
+    // Exactly two ANALYZE statements per run: the top-of-run one over every table
+    // a rule reads, and the one across the foreground derivation seam. There is
+    // none for `pages` after the wait (29e, owner rulings): the background chain
+    // ends with `VACUUM (ANALYZE, PARALLEL 0) pages`, which takes the statistics
+    // the deferred rules and the metric phase plan on.
+    expect(issued).toHaveLength(2);
     // Once per run, at the top, before the first rule reads them. `render_a11y`
     // (Phase 29b) is read by the accessibility rules and written only by the
     // render pass, never by a derivation, so once is enough.
@@ -640,17 +644,19 @@ describe("runRules against the database", () => {
       expect(perTable(table), `${table}: twice per run`).toBe(2);
       expect(issued[1], `${table}: across the derivation seam`).toContain(table);
     }
-    // `pages` is twice for the same reason one level down — the link chain
-    // rewrites its `click_depth` and link columns, entirely null when the
-    // top-of-run statement samples them on a crawl's first run, and
-    // `structure.click-depth-distribution` groups by one. But the chain runs in
-    // the background (29e) and may still be writing at the derivation seam, so
-    // `pages` is no longer in that statement: it is analyzed on its own after
-    // the wait, before the deferred query rules and the metric phase.
-    expect(perTable("pages"), "pages: twice per run").toBe(2);
+    // `pages` is covered twice, by two different statements. The top-of-run
+    // ANALYZE samples it before the chain has written `click_depth` and the link
+    // columns (entirely null on a crawl's first run). The chain's closing
+    // `VACUUM (ANALYZE, PARALLEL 0) pages` samples it after the last write, so
+    // `structure.click-depth-distribution` plans on the columns as written. It is
+    // not in the seam statement (the chain may be writing then), and there is no
+    // `ANALYZE pages` after the wait: the vacuum already did that job.
+    expect(perTable("pages"), "pages: ANALYZE once, at the top").toBe(1);
     expect(issued[0], "pages: at the top").toContain("pages");
     expect(issued[1], "pages: not across the seam, the chain may be writing").not.toContain("pages");
-    expect(issued[2], "pages: alone, after the wait").toEqual(["pages"]);
+    expect(vacuumStatements, "pages: one vacuum, from the chain").toEqual([
+      "VACUUM (ANALYZE, PARALLEL 0) pages",
+    ]);
     // `metrics` is deliberately absent from every statement: no rule reads it,
     // the metric phase only writes it.
     expect(perTable("metrics"), "metrics: no rule reads it").toBe(0);

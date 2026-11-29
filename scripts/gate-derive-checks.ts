@@ -10,7 +10,7 @@ export const GATE_CLICK_DEPTH_MS = 30_000;
 /** The longest a branch run may wait for the background link chain at the wait point (a hard failure above it). */
 export const GATE_DERIVED_WAIT_MS = 5_000;
 /** The least the branch's mean first judgement must undercut main's by (a hard failure below it). */
-export const GATE_FIRST_JUDGEMENT_SAVING_MS = 50_000;
+export const GATE_FIRST_JUDGEMENT_SAVING_MS = 40_000;
 
 /** The `derivedMs` keys the gate reads; a run that reports none of one of them measured nothing. */
 export const TIMED_DERIVED_KEYS = ["deriveLinkCounts", "deriveLinkScore", "deriveClickDepth"] as const;

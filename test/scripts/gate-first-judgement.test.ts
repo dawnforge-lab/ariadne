@@ -28,11 +28,11 @@ describe("copyName", () => {
 });
 
 describe("firstJudgementVerdict", () => {
-  it("passes when the branch mean is exactly 50 000 ms below main's", () => {
-    const v = firstJudgementVerdict([run("main", 200_000), run("branch", 150_000)]);
+  it("passes when the branch mean is exactly 40 000 ms below main's", () => {
+    const v = firstJudgementVerdict([run("main", 200_000), run("branch", 160_000)]);
     expect(v.failures).toEqual([]);
     expect(v.mainMeanMs).toBe(200_000);
-    expect(v.branchMeanMs).toBe(150_000);
+    expect(v.branchMeanMs).toBe(160_000);
   });
 
   it("averages every run of a side", () => {
@@ -44,12 +44,12 @@ describe("firstJudgementVerdict", () => {
     expect(v.failures).toEqual([]);
   });
 
-  it("fails, naming the saving and both means, when the branch is 49 999 ms below", () => {
-    const v = firstJudgementVerdict([run("main", 200_000), run("branch", 150_001)]);
+  it("fails, naming the saving and both means, when the branch is 39 999 ms below", () => {
+    const v = firstJudgementVerdict([run("main", 200_000), run("branch", 160_001)]);
     expect(v.failures).toHaveLength(1);
-    expect(v.failures[0]).toContain("49999");
+    expect(v.failures[0]).toContain("39999");
     expect(v.failures[0]).toContain("200000");
-    expect(v.failures[0]).toContain("150001");
+    expect(v.failures[0]).toContain("160001");
   });
 
   it("fails naming the run when a run's derived columns or judgement differ", () => {

@@ -45,10 +45,12 @@ export interface RunSummary {
    * `performance.now()`. Every surface that answers the summary carries it, so
    * the derive step's cost is visible without a profiler.
    *
-   * One key per derivation, the background chain's three included. Since 29e
-   * each is that derivation's own wall time MEASURED WHILE OTHER WORK RUNS: the
-   * chain shares Postgres with the page pass and the query rules, so its
-   * numbers can grow while costing the run nothing. What the chain cost the run
+   * One key per derivation, the background chain's three included, and one more
+   * for the chain's closing `VACUUM (ANALYZE, PARALLEL 0) pages`, keyed
+   * `vacuumPages` (not a derivation, but timed by the chain like one), seven in
+   * all. Since 29e each is that step's own wall time MEASURED WHILE OTHER WORK
+   * RUNS: the chain shares Postgres with the page pass and the query rules, so
+   * its numbers can grow while costing the run nothing. What the chain cost the run
    * is `derivedWaitMs`. The key order is not meaningful — the two halves finish
    * in whatever order they finish — and nothing may depend on it.
    */
@@ -106,8 +108,8 @@ export type Derivation = (db: Db, crawlId: string) => Promise<Record<string, num
 
 /**
  * The derivations, in two ordered lists: the three the run does in the
- * foreground, between the page pass and the query rules, and the three that
- * make up the background link chain (29e).
+ * foreground, between the page pass and the query rules, and the background
+ * link chain (29e): three derivations and the vacuum that closes them.
  *
  * Ordered and explicit rather than discovered: a derivation that reads another
  * derivation's table would depend on this order, so the order is a list one can
@@ -132,22 +134,69 @@ const foregroundDerivations: readonly Derivation[] = [
 ];
 
 /**
+ * THE CHAIN'S CLOSING VACUUM (29e, owner rulings at the gate): `VACUUM (ANALYZE,
+ * PARALLEL 0) pages`, the last step of `BACKGROUND_CHAIN`.
+ *
+ * NOT A DERIVATION, and it rides the chain's machinery on purpose: it is typed
+ * as one so the chain times it into `derivedMs.vacuumPages` and reports a
+ * failure as the chain's standard `derivation 'vacuumPages' threw`, with nothing
+ * written twice. It writes no column and counts nothing, so it returns `{}`.
+ *
+ * WHY IT EXISTS. The three derivations rewrite most of `pages` (click depth,
+ * link counts, link score), which leaves the table full of dead row versions and
+ * its statistics describing the columns as they were before. Measured at the
+ * gate, the first-judgement run then paid for it in the near-duplicate rule,
+ * the one query rule that reads `pages` hard: the planner chose badly on the
+ * bloated, stale table and the run lost the time the chain had saved. The
+ * vacuum removes the dead versions and takes fresh statistics in one pass, and
+ * it replaces the `ANALYZE pages` the run used to take after the wait.
+ *
+ * WHY IN THE CHAIN. Two reasons. It must follow the last write to `pages`, and
+ * the chain is the one place that knows when that is. And it should be hidden
+ * under the same cover as the derivations: the run reaches the wait with the
+ * chain, vacuum included, almost always already done.
+ *
+ * WHY `PARALLEL 0`. A parallel VACUUM allocates dynamic shared memory, and the
+ * dev container's `/dev/shm` is 64 MB: it fails there with "could not resize
+ * shared memory segment". `PARALLEL 0` keeps it in one process, which for one
+ * table is no slower in any way the gate can see.
+ *
+ * THE LOCK. VACUUM takes `ShareUpdateExclusiveLock` on `pages`. That conflicts
+ * with another VACUUM or ANALYZE of `pages` and with nothing else, so a
+ * concurrent run's own ANALYZE or vacuum waits its turn, and reads and writes
+ * (including the next crawl's inserts and this run's rules) carry on. There is
+ * no cycle: the vacuum holds no other lock and waits for none while it holds
+ * this one.
+ *
+ * VACUUM cannot run inside a transaction block, so it goes through `db.execute`
+ * on the pool and never through `db.transaction`. No catch: a failed vacuum
+ * fails the run (hard rule 7).
+ */
+export async function vacuumPages(db: Db, _crawlId: string): Promise<Record<string, number>> {
+  await db.execute(sql`VACUUM (ANALYZE, PARALLEL 0) pages`);
+  return {};
+}
+
+/**
  * THE BACKGROUND LINK CHAIN (29e): the three derivations that read `links` and
- * write columns of `pages`, which are the slow ones at 50k pages.
+ * write columns of `pages`, which are the slow ones at 50k pages, and the
+ * vacuum of `pages` that follows the last of them (`vacuumPages`).
  *
  * They run one after another, never two at once, so no two of them update
  * `pages` at the same time; the chain as a whole runs alongside the page pass,
  * the foreground derivations and every query rule that does not declare
  * `readsLinkDerivations`. Click depth goes first because it is the shortest and
- * `structure.deep-page` needs only it. Nothing the foreground reads is written
- * here, and nothing written here is read before the wait in `runRules`: the
- * page rules read none of these columns and no undeclared query rule does
- * (pinned against the sources by test/rules/link-derivations.test.ts).
+ * `structure.deep-page` needs only it. The vacuum goes last because it must
+ * follow every write it is there to clean up after. Nothing the foreground
+ * reads is written here, and nothing written here is read before the wait in
+ * `runRules`: the page rules read none of these columns and no undeclared query
+ * rule does (pinned against the sources by test/rules/link-derivations.test.ts).
  */
 export const BACKGROUND_CHAIN: readonly Derivation[] = [
   deriveClickDepth,
   deriveLinkCounts,
   deriveLinkScore,
+  vacuumPages,
 ];
 
 /**
@@ -571,7 +620,8 @@ export async function runRules(
     //
     // `pages` is NOT in this statement any more (29e): the background chain may
     // still be rewriting its columns at this point, so statistics taken now could
-    // describe them half-written. It is analyzed on its own after the wait, below.
+    // describe them half-written. The chain's closing `vacuumPages` takes them
+    // once the last write is done.
     //
     // Same idiom as above and for the same reason: no catch, because a plan
     // built on statistics that describe an empty table is a slow query and never
@@ -647,15 +697,16 @@ export async function runRules(
       throw chainFailed;
     }
 
-    // Statistics for `pages`, now that the chain has finished writing it. On a
-    // crawl's first run `click_depth` and the link columns are entirely null
-    // when the top-of-run statement samples the table, so the planner believes
+    // NO `ANALYZE pages` HERE: the chain's closing `VACUUM (ANALYZE, PARALLEL 0)
+    // pages` (`vacuumPages`) has run by now and took the statistics. On a crawl's
+    // first run `click_depth` and the link columns are entirely null when the
+    // top-of-run statement samples the table, so the planner would believe
     // `click_depth is not null` selects nothing — and then
-    // `structure.click-depth-distribution` groups by it. The same first-run
-    // statistics argument as `url_params`, one level down, and taken after the
-    // wait so the declared rules and the metric phase plan on the columns as
-    // written. Same idiom again: no catch.
-    await db.execute(sql`ANALYZE pages`);
+    // `structure.click-depth-distribution` groups by it. That is the same
+    // first-run argument as `url_params`, one level down, and the vacuum answers
+    // it after the last write, so the declared rules and the metric phase plan
+    // on the columns as written. A second ANALYZE straight after would sample the
+    // same table to learn the same thing.
 
     for (const rule of queryRules) if (rule.readsLinkDerivations === true) await runQueryRule(rule);
     await flush();
