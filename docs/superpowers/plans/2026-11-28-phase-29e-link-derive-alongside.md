@@ -418,3 +418,29 @@ git commit -m "docs(gates): Phase 29e gate record; Phases 0–29e shipped (29e)"
 - [ ] **Step 7: Keep the gate databases**
 
 Keep `ariadne_gate29e` and `ariadne_gate29e_base`, and the `<scratchpad>/main-b27996d` worktree, until the owner says to drop them. Ask in the PR hand-off.
+
+---
+
+### Task 6: The chain's closing vacuum and the 40 s bar (owner rulings, 2026-11-29)
+
+Added after the first gate attempt; see the design's "Owner rulings at the gate". Clauses 3–5 of
+Task 5 are re-run after this task.
+
+**Files:**
+- Modify: `src/rules/run.ts` (the chain's last step, the post-wait ANALYZE, comments, `RunSummary.derivedMs` doc)
+- Modify: `scripts/gate-derive-checks.ts` (`GATE_FIRST_JUDGEMENT_SAVING_MS`)
+- Modify: `test/rules/run-chain.test.ts`, `test/rules/run.test.ts` (ANALYZE test), `test/scripts/gate-first-judgement.test.ts`
+- Modify: any surface that says the summary's `derivedMs` has exactly six keys (`src/api/mcp.ts`, `docs/talos-surface.md`, `skills/ariadne-crawl/SKILL.md`) — only if it says so
+
+**Interfaces:**
+- Produces: `export async function vacuumPages(db: Db, _crawlId: string): Promise<Record<string, number>>` in `src/rules/run.ts`, which runs `VACUUM (ANALYZE, PARALLEL 0) pages` through `db.execute` (never inside a transaction) and returns `{}`. `BACKGROUND_CHAIN` becomes `[deriveClickDepth, deriveLinkCounts, deriveLinkScore, vacuumPages]`, so the vacuum inherits the chain's timing (`derivedMs.vacuumPages`) and its failure handling (`derivation 'vacuumPages' threw`).
+- `GATE_FIRST_JUDGEMENT_SAVING_MS = 40_000`.
+
+- [ ] **Step 1: Write the failing tests**
+  - `run-chain.test.ts`: `the chain ends with VACUUM (ANALYZE, PARALLEL 0) pages, after the last derivation` — a recording `Db` proxy (the ANALYZE test's pattern) captures `execute` texts; the vacuum statement appears exactly once, and after the last `deriveLinkScore` write. Rename `derivedMs names all six derivations` to `derivedMs names all six derivations and the chain's vacuum` and expect seven keys.
+  - `run.test.ts` ANALYZE test: two ANALYZE statements again (top-of-run, and `url_params, structured_data, hreflang`); `pages` is covered by the top-of-run ANALYZE and by exactly one `VACUUM (ANALYZE, PARALLEL 0) pages`; no `ANALYZE pages` after the wait. Comments say why.
+  - `gate-first-judgement.test.ts`: the boundary moves to 40 000 ms passes / 39 999 ms fails.
+- [ ] **Step 2: Run them and see them fail** — `npx vitest run test/rules/run-chain.test.ts test/rules/run.test.ts test/scripts/gate-first-judgement.test.ts`
+- [ ] **Step 3: Implement** — `vacuumPages`, appended to `BACKGROUND_CHAIN`; remove the post-wait `ANALYZE pages`; the constant. Comments: why the vacuum (the near-duplicate timing risk, measured), why `PARALLEL 0` (dev container shared memory), why it lives in the chain (hidden, and it must follow the last write), the lock it takes (`ShareUpdateExclusiveLock` on `pages`: a concurrent run's `ANALYZE`/`VACUUM` of `pages` waits, no cycle), and that the vacuum is not a derivation but rides the chain's machinery on purpose.
+- [ ] **Step 4: Verify** — the focused tests, `npx tsc --noEmit`, `npm test` once.
+- [ ] **Step 5: Commit** — `feat(rules): the background chain ends with VACUUM (ANALYZE, PARALLEL 0) pages; first-judgement bar 40 s (29e, owner rulings)`

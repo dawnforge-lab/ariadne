@@ -59,7 +59,7 @@ The owner chose it on those terms.
 ## Goals
 
 1. **The rules run is shorter.** On the same 50k crawl, back to back on the same machine, the
-   branch's rules run takes at least 50 s less wall time than main's.
+   branch's rules run takes at least 40 s less wall time than main's (the owner lowered this from 50 s on 2026-11-29; see "Owner rulings at the gate").
 2. **The judgement is identical.** Same findings (rule, page, severity, dedupe key, details),
    same metric rows, and same derived values (click depths exact, counts exact, link scores
    within 1e-9) as main on the same crawl.
@@ -243,7 +243,7 @@ needs no change beyond what the script writes.
      27–28 s), and repeated re-judging bloats `pages`, which would bias the order.
    - Main (`b27996d`) and the branch each judge two copies, alternating, on the same machine
      and under the same heap cap (384).
-   - The branch's mean rules wall time is at least 50 s below main's.
+   - The branch's mean rules wall time is at least 40 s below main's (50 s before the owner's 2026-11-29 ruling).
    - `scripts/gate-rules.ts` does not gate timings on a reused crawl (`isGate` is false), so
      this comparison is its own procedure; the plan builds it.
 5. **Identical, on the same crawl.**
@@ -278,3 +278,38 @@ needs no change beyond what the script writes.
 - Whether `pages` stays in the second `ANALYZE`.
 - The test seams: a test needs to hold a derivation open until it says so.
 - Whether `crawl_overview`'s and the CLI's printing of the summary shows `derivedWaitMs`.
+
+## Owner rulings at the gate (2026-11-29)
+
+The first-judgement comparison (main `b27996d` against the branch, two fresh template copies
+each, alternating) measured main at 435.3 s and the branch at 391.1 s: **44.2 s saved**, against
+the 50 s in Goal 1. Everything else passed: identical derived values, findings and metrics in
+all four runs, `derivedWaitMs` 0, peak 267 MB.
+
+The owner chose to investigate first. Per-rule timelines found two things:
+
+- **The overlap has a cost.** `hreflang.non-indexable-target` and
+  `hreflang.missing-return-link` are the first query rules, so they run while the chain rewrites
+  `pages`, and they are about 16 s slower than on main. Running the chain with parallel query
+  off changed nothing, so this is not CPU from parallel workers. No results-neutral change
+  recovered the 50 s.
+- **A timing risk the design did not foresee.** In 1 of 3 branch runs, `content.near-duplicate`
+  took 255 s instead of 91 s, although it started after the chain had finished. Autovacuum had not
+  yet removed the dead row versions `deriveLinkScore` left in `pages`, so the rule's band-index
+  bitmap scans visited them. On main, the derivations finish about 2 minutes before that rule
+  runs, and none of 5 main runs showed it.
+
+The owner's rulings ("44 s + vacuum"):
+
+1. **The speed bar is 40 s**, not 50 s. Goal 1 and gate clause 4 now say 40 s.
+2. **The chain ends with `VACUUM (ANALYZE, PARALLEL 0) pages`**, so the dead row versions are
+   removed and the statistics refreshed as soon as the last derivation commits, instead of
+   whenever autovacuum gets to it.
+   - `PARALLEL 0` is needed because a parallel vacuum needs more shared memory than the dev
+     container's 64 MB `/dev/shm` allows. A parallel vacuum there failed with "could not resize
+     shared memory segment".
+   - It covers the post-wait `ANALYZE pages`, which is therefore dropped.
+   - Tested: the vacuum took about 10 s, fully hidden (`derivedWaitMs` 0), and the run stayed at
+     392 s with `content.near-duplicate` at 92 s.
+   - The cost, as the owner accepted it: one `VACUUM` of the whole `pages` table per rules run.
+     It scans only the blocks that changed, but in production that table holds every crawl.
