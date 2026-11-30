@@ -6,10 +6,13 @@ Date: 2026-11-29. Spec: `docs/superpowers/specs/2026-11-27-phase-29e-link-derive
 `worktree-phase-29e`, built on `b27996d` (main after PR #36).
 
 Code under test: `b91c796`. All gate runs below used it, except Task 2's A/A baseline (§4.1)
-and the first comparison (§4.2), which ran before Task 6 existed.
+and the first comparison (§4.2), which ran before Task 6 existed. CI then found a re-run
+difference in `link_score_raw`, fixed in `9d7bb15`. Clauses 1, 3, 4 and 5 were re-run on that
+commit (§1, §3.1, §4.4).
 
-**Verdict: all five clauses pass.** Clause 4 passes against the 40 s bar the owner set at the
-gate (§6). The final run saved 53.0 s, which also clears the original 50 s.
+**Verdict: all five clauses pass, on `b91c796` and again on `9d7bb15`.** Clause 4 passes against
+the 40 s bar the owner set at the gate (§6). The re-run saved 58.5 s (53.0 s on `b91c796`),
+which also clears the original 50 s.
 
 All gate runs used databases made for them on the dev container, each migrated with
 `npm run db:migrate` (62 migrations, 0000–0061; this phase adds none):
@@ -24,6 +27,7 @@ the investigation (`ariadne_gate29e_inv*`). The gate never connected to the dev 
 ## 1. Clause 1: suite and types
 
 - On `b91c796`, `npm test` passes all 216 files and 5,538 tests with exit 0. `npx tsc --noEmit` is clean.
+- On `9d7bb15`, `npm test` passes all 216 files and 5,540 tests with exit 0, and `npx tsc --noEmit` is clean. CI passes too (test and docker).
 - After the run, `ps` finds no node process running `src/worker/serve.ts` or `src/api/serve.ts`.
 
 ## 2. Clause 2: the design's tests
@@ -65,6 +69,22 @@ nothing, because the wait is 0.
 
 The rules wall time here is not comparable to §4: this crawl is judged in the same process
 that crawled and rendered it.
+
+### 3.1 Re-run on `9d7bb15` (fixed summation order): GATE PASSED
+
+Same command, same database, a new crawl.
+
+| Measure | Result |
+|---|---|
+| Peak RSS, crawl / render / rules | 277.9 / 277.9 / 273.9 MiB (≤ 306.4 local, ≤ 512) |
+| `derivedWaitMs` | 0 ms (≤ 5,000 ms) |
+| Rules wall time | 396.0 s |
+| `deriveClickDepth` | 18.4 s |
+| `deriveLinkCounts` + `deriveLinkScore` | 27.0 + 42.5 = 69.5 s, a **warning** above 60 s (66.8 s on `b91c796`) |
+| `vacuumPages` | 10.3 s |
+
+Phase split: page rules 35.0 s, foreground derivations 7.1 s, query rules 315.9 s (the wait
+0.0 s), metric rules 29.9 s.
 
 ## 4. Clauses 4 and 5: faster and identical, on first judgements
 
@@ -111,6 +131,26 @@ Here the branch side was a checkout at `0854c38`, which had the tooling only and
   - `vacuumPages` 8.9–9.5 s, inside the chain;
   - `content.near-duplicate` 90.9–91.0 s.
 
+### 4.4 Re-run on `9d7bb15` (fixed summation order): passes
+
+Same template, crawl and main checkout (`b27996d`; `origin/main` had not moved).
+
+| | main 1 | branch 2 | main 3 | branch 4 |
+|---|---|---|---|---|
+| Rules wall | 436.6 s | 377.7 s | 436.3 s | 378.4 s |
+| `derivedWaitMs` | — | 0 | — | 0 |
+| `deriveLinkScore` | 30.9 s | 40.2 s | 30.5 s | 39.8 s |
+| derived values / findings and metrics | ref | same / same | same / same | same / same |
+
+- **Clause 4 passes.** Main's mean is 436.5 s and the branch's 378.0 s, so the branch saves **58.5 s** against the 40 s bar.
+- **Clause 5 passes.**
+  - The tool's verdict: derived columns, the findings multiset and the metric rows all match main.
+  - The two branch exports are byte-identical, as are the two main exports.
+  - Main and the branch differ only in `link_score_raw`, on all 50,000 rows, by at most 1.3e-14 relative. Main sums in plan order and the branch in key order, so this is expected.
+  - Every `link_score` (0–100), depth and count is identical.
+- **`deriveLinkScore` is about 9 s slower than main's**, while it overlaps the foreground. The ordered sums cannot use hash aggregation, so each iteration sorts the edges. The wait is still 0.
+- The script dropped all four of its copies.
+
 ## 5. What changed from the plan
 
 - **The A/A branch side was a detached checkout at `0854c38`**, not the working tree. That let Task 3 proceed while the base crawl was made, and kept the A/A run comparing like with like.
@@ -133,6 +173,17 @@ Here the branch side was a checkout at `0854c38`, which had the tooling only and
   - The chain ends with `VACUUM (ANALYZE, PARALLEL 0) pages`, which replaces the post-wait `ANALYZE pages`.
   - The cost was accepted as "one vacuum of the whole `pages` table per rules run, which scans only the blocks that changed". **Corrected after the final review (2026-11-29); the owner re-confirmed the vacuum on this corrected cost on 2026-11-30 ("Keep it"):** the heap pass is bounded by the visibility map, but the index pass scans every index of `pages` in full (20 indexes, including the primary key, on the dev database; in production they cover every crawl). The derived columns are not indexed, yet most of the chain's updates cannot be HOT, so index entries are created; Postgres skips the index pass only when fewer than about 2% of heap pages have dead items. Concurrent rules runs serialize on the lock (a second run's top-of-run `ANALYZE pages, ...` and its own vacuum wait for the first run's vacuum). On a small crawl in a large shared `pages` table the foreground may be too short to hide the vacuum, so the wait shows in `derivedWaitMs` and that crawl's first judgement can be slower than on main. The gate measured only single-crawl databases (template copies), which cannot show any of this.
 
+- **2026-11-30, CI failed on PR #37.**
+  - **The failure:** `run-chain.test.ts`'s "two concurrent runs" test saw `link_score_raw` differ in its last bits between two runs on a fresh database.
+  - **The cause:**
+    - It dates from 29c and is not concurrency; it reproduced with the runs sequential.
+    - `deriveLinkScore`'s double sums took rows in plan order.
+    - A fresh database plans the first run without statistics and the next with them.
+  - **Owner's choice:** "Deterministic SQL". Each sum now orders its input by a unique key (`9d7bb15`).
+  - **New test:** it derives one graph under five planner settings and requires bit-identical values. It failed before the fix.
+  - **Review:** a review of the commit found no issues.
+  - **Re-gate:** §1, §3.1, §4.4.
+
 ## 7. Ordering audit (design: moving three rules must change no output)
 
 Every read of `issues` in `src/api` that returns rows orders them on stable keys, in SQL or in
@@ -149,7 +200,9 @@ truncation note (§8).
 - **M-5, the role must own `pages`.** VACUUM and ANALYZE silently skip a table the connecting role does not own (PG16 issues a WARNING, which node-postgres discards). The vacuum is now the only statistics refresh after the derived-column writes. A startup check is the follow-up.
 - **M-6, pool clients.** A rules run now holds up to 2 pool clients (of `max: 10`), so 5 concurrent `crawl_rules` saturate the API pool. Heartbeats share that pool with `deadAfter` 60 s, so a long-starved heartbeat could get a live rules job reaped. A pre-existing risk, made likelier; follow-up.
 - **Recommendation, not implemented:** a dead-tuple signal after the vacuum, so its effect is visible.
-- **Gate databases and checkouts kept until the owner says otherwise:**
+- **The link score's ordered sums sort the edges on every iteration** (`9d7bb15`). With the default `work_mem` the sort likely spills to disk at 50k. It cost about 9 s here, hidden by the wait of 0. If it ever shows in `derivedWaitMs`, a configurable `work_mem` for that transaction is the lever (reviewer's estimate; not measured with EXPLAIN).
+- **Bit-identical within one database, not across collations.** Node numbers follow `order by p.url`, so two servers whose collations sort URLs differently could still differ in the last bits. Same-database re-runs and template copies are unaffected, and the gate compares main and the branch within 1e-9.
+- **Gate databases and checkouts to be removed once the PR merges** (owner, 2026-11-30: "Merge and clean"):
   - databases `ariadne_gate29e`, `ariadne_gate29e_base` and `ariadne_gate29e_smoke`;
   - worktrees `<scratchpad>/main-b27996d` and `<scratchpad>/tools-0854c38`.
 - **Carried from 29d §8, unchanged:**
