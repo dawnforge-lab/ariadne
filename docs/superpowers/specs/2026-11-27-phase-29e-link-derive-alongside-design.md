@@ -324,4 +324,4 @@ The owner's rulings ("44 s + vacuum"):
      may be too short to hide the vacuum; the wait then shows in `derivedWaitMs`, and that crawl's
      first judgement can be slower than on main. The gate measured only single-crawl databases
      (template copies), which cannot show any of this; before multi-tenant use, measure
-     `vacuumPages` on a `pages` table holding several crawls. Awaiting the owner's re-confirmation.
+     `vacuumPages` on a `pages` table holding several crawls. The owner re-confirmed the vacuum on this corrected cost on 2026-11-30 ("Keep it").
