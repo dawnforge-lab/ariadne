@@ -220,6 +220,8 @@ describe("deriveLinkCounts against the database", () => {
       "deriveSchemaValidation",
       "deriveSitemapHreflang",
       "deriveUrlParams",
+      // The background chain's closing VACUUM, timed like a derivation.
+      "vacuumPages",
     ]);
   });
 });

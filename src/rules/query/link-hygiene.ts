@@ -630,9 +630,10 @@ async function highOutlinkFindings(
   maxInternal: number,
   maxExternal: number,
 ): Promise<Finding[]> {
-  // The counts are written by `deriveLinkCounts`, which `runRules` runs before
-  // any query rule. A fetched page with a null count means it has not run;
-  // reading null as 0 would report "no high outlinks" for a crawl never judged.
+  // The counts are written by `deriveLinkCounts`, in the background link chain
+  // that `runRules` waits for before this rule (`readsLinkDerivations`). A
+  // fetched page with a null count means it has not run; reading null as 0
+  // would report "no high outlinks" for a crawl never judged.
   const underived = await db.execute<{ page_url: string }>(sql`
     select p.url as page_url
     from pages p
@@ -706,9 +707,10 @@ async function genericOnlyFindings(
   caps: RuleCaps,
   minInlinks: number,
 ): Promise<Finding[]> {
-  // The count is written by `deriveLinkCounts`, which `runRules` runs before any
-  // query rule. Null means it has not run; reading it as 0 would report "no
-  // page is named only generically" for a crawl that was never counted.
+  // The count is written by `deriveLinkCounts`, in the background link chain
+  // that `runRules` waits for before this rule (`readsLinkDerivations`). Null
+  // means it has not run; reading it as 0 would report "no page is named only
+  // generically" for a crawl that was never counted.
   const underived = await db.execute<{ page_url: string }>(sql`
     select p.url as page_url
     from pages p
@@ -865,6 +867,9 @@ export const linkHygieneRules: QueryRule[] = [
   defineRule<QueryRule>({
     kind: "query",
     id: HIGH_OUTLINKS.id,
+    // Reads `pages.outlinks_internal` / `outlinks_external`, which the
+    // background link chain writes (29e).
+    readsLinkDerivations: true,
     checkIds: ["CHECK-33"],
     category: CATEGORY,
     severity: HIGH_OUTLINKS.severity,
@@ -893,6 +898,8 @@ export const linkHygieneRules: QueryRule[] = [
     // "Every inlink is generic" is a claim about the site's whole link graph; a
     // list crawl knows only the links among the listed pages (Phase 27c).
     needsSpider: true,
+    // Reads `pages.inlinks_internal`, which the background link chain writes (29e).
+    readsLinkDerivations: true,
     checkIds: ["CHECK-86"],
     category: CATEGORY,
     severity: GENERIC_ONLY.severity,

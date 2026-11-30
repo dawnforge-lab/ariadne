@@ -884,11 +884,14 @@ export function createMcpServer({ db, config }: CreateMcpServerOpts): AriadneMcp
       description:
         "Judge a finished crawl: run every rule in the registry over it and write " +
         "the findings and metrics. Answers the run summary — {pagesScanned, " +
-        "findings, byRule, derived, derivedMs, metrics, byMetric} — not the findings " +
-        "themselves; read those with issues_list and metrics_get. Those seven are " +
-        "the whole summary. derivedMs is the wall time in milliseconds of each " +
-        "derivation, by name; there is no whole-run duration, so time the call " +
-        "yourself if you want one.\n\n" +
+        "findings, byRule, derived, derivedMs, derivedWaitMs, metrics, byMetric} — not " +
+        "the findings themselves; read those with issues_list and metrics_get. Those " +
+        "eight are the whole summary. derivedMs is the wall time in milliseconds of " +
+        "each derivation, by name, and it also carries vacuumPages, the background " +
+        "chain's closing VACUUM (ANALYZE, PARALLEL 0) pages, which is not a " +
+        "derivation; derivedWaitMs is the milliseconds the run waited " +
+        "for the background link derivations, 0 when they had already finished. " +
+        "There is no whole-run duration, so time the call yourself if you want one.\n\n" +
         "pagesScanned here is the crawl's page count, and crawl_status answers " +
         "the same number without judging anything — so a crawl somebody else " +
         "judged does not need a second pass to be described.\n\n" +

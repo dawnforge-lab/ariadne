@@ -273,11 +273,12 @@ async function orphanFindings(
  * therefore "not this rule's finding", not "already reported once elsewhere".
  *
  * A QUERY rule for one reason, and it is the reason the move had to happen at
- * all: `deriveClickDepth` fills the column in the DERIVATION phase, which runs
- * after the page cursor and before the query rules (src/rules/run.ts). A page
- * rule reading `click_depth` would see last run's value, or null on a crawl's
- * first judgement — a rule that always passes the first time it is asked, which
- * is hard rule 1.
+ * all: `deriveClickDepth` fills the column in the background link chain, which
+ * runs alongside the page cursor and the other query rules and is waited for
+ * only before the rules that declare `readsLinkDerivations`, this one among them
+ * (src/rules/run.ts, 29e). A page rule reading `click_depth` would see last
+ * run's value, or null on a crawl's first judgement — a rule that always passes
+ * the first time it is asked, which is hard rule 1.
  *
  * Indexable 200s only, the same cohort `links.orphan` reports over: click depth
  * is about crawl attention and internal link equity, and a page that is not
@@ -472,6 +473,8 @@ export const linkGraphRules: QueryRule[] = [
     kind: "query",
     id: DEEP.id,
     needsSpider: true,
+    // Reads `pages.click_depth`, which the background link chain writes (29e).
+    readsLinkDerivations: true,
     checkIds: ["CHECK-31"],
     category: "technical",
     severity: DEEP.severity,

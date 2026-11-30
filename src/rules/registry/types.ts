@@ -206,6 +206,23 @@ interface RuleMeta {
    */
   listPartial?: true;
   /**
+   * Phase 29e: the rule reads a column the background link chain writes —
+   * `pages.click_depth`, `inlinks_internal`, `outlinks_internal`,
+   * `outlinks_external`, `link_score` or `link_score_raw` (`LINK_DERIVED_COLUMNS`,
+   * src/rules/run.ts). The runner orders by it: `deriveClickDepth`,
+   * `deriveLinkCounts` and `deriveLinkScore` run alongside the page pass and the
+   * other query rules, and a declared rule runs after them all, behind the one
+   * wait for the chain. An undeclared rule that read one would see last run's
+   * value, or null on a crawl's first judgement.
+   *
+   * QUERY RULES ONLY, and `true` or absent, never `false`. A page rule runs
+   * before the chain finishes, so it cannot wait for it; the metric phase always
+   * runs after the chain, so a metric rule has nothing to declare. `defineRule`
+   * refuses both. test/rules/link-derivations.test.ts pins which rules carry it
+   * and scans the sources for an undeclared reader.
+   */
+  readsLinkDerivations?: true;
+  /**
    * THE RULE'S REPORT, column by column — what a reader sees after the four
    * standard columns every finding row carries (`address`, `statusCode`,
    * `indexability`, `indexabilityStatus`).

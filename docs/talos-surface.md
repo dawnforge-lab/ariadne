@@ -1,13 +1,13 @@
 # The Ariadne surface Talos codes against
 
-**Status:** the contract as of Phase 29d (ruleset 0.29.0, migrations 0000–0061,
+**Status:** the contract as of Phase 29e (ruleset 0.29.0, migrations 0000–0061,
 38 MCP tools / 38 HTTP routes; every column label in this document is served
 under the ruleset version the engine reports — `rules_catalog`'s
 `rulesetVersion`, which the metric-table pass moves).
 `docs/talos-integration.md` says *why* the seam exists and what obligations bind
 it; this document says *what the seam is*.
 
-**What Phase 29c has changed here so far: the link graph is summarised per page, and
+**What Phases 29c and 29e have changed here so far: the link graph is summarised per page, and
 two crawls can be diffed field by field.** Three tools and three routes are added
 (35 → 38 / 38), and existing answers gain fields:
 
@@ -26,7 +26,8 @@ two crawls can be diffed field by field.** Three tools and three routes are adde
 - **`crawl_overview`** gains a `link-counts` section (§4.3b), after `click-depth`; on a
   crawl not judged, or judged before 29c, it is absent and named in `notMeasured`.
 - **A thirteenth CSV view,** `anchors_by_target` (§12).
-- **The `crawl_rules` summary** gains `derivedMs`, the milliseconds each derivation took.
+- **The `crawl_rules` summary** gains `derivedMs`, the milliseconds each derivation took; it also carries `vacuumPages`, the background chain's closing `VACUUM (ANALYZE, PARALLEL 0) pages`, which is not a derivation (a reader summing it should know it is included).
+- **The `crawl_rules` summary** gains `derivedWaitMs` (29e, additive): the milliseconds the run waited for the background link derivations, 0 when they had already finished.
 
 The ruleset moves to **0.28.0**
 (229 rules: 72 page / 140 query / 17 metric; 33 critical / 97 warning / 99 info, the
@@ -36,7 +37,7 @@ gives the eight distribution numbers of the link score, the share of internal li
 weight a page holds (random-surfer model, damping 0.85), scaled 0 to 100 (every page 100
 when max and min agree within 1e-9 relative), for the site and each template. A page whose
 robots meta or X-Robots-Tag says nofollow (or none) passes no link score through its links (its weight is shared evenly, as for a page with no links). The edge rule reads the two stored columns `robots_meta` and `x_robots_tag` only, so a bot-specific `<meta name=somebot>` (stored elsewhere) does not drop edges. `links.high-outlinks` now reads the per-page outlink counts the
-rules run derives before any rule runs; its findings are unchanged, and a fetched page
+rules run derives in the background (29e), and the rule waits for them; its findings are unchanged, and a fetched page
 whose counts were never derived makes the rule fail loudly instead of reading as zero.
 The new rule `links.anchors-generic-only` (info, CHECK-86) names an indexable page with
 `GENERIC_ANCHOR_MIN_INLINKS` or more internal inlinks, every one of whose anchors is
