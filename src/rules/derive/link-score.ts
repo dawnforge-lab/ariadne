@@ -27,6 +27,13 @@
  * sum|v' - v| is below the tolerance, or after the maximum. Each iteration is a
  * fixed number of set-based statements; only the scalar change is read back.
  *
+ * FIXED SUMMATION ORDER (29e). Every double sum names its order (`order by` a
+ * unique key inside the aggregate). Floating-point addition is not associative,
+ * so without it the plan decided the order and a re-run could differ in the
+ * last bits: a fresh database plans the first run without statistics and the
+ * next one with them (seen in CI). With it the raw values are bit-identical
+ * whatever plan Postgres picks.
+ *
  * THE SCORE (R5). `link_score` is an integer 0-100, `round(100 * ln(raw/min) /
  * ln(max/min))` over the graph's pages, so 100 is the crawl's top page. When
  * max = min within `LINK_SCORE_EQUAL_TOLERANCE` (relative: `max - min <=
@@ -176,11 +183,11 @@ export async function deriveLinkScore(db: Db, crawlId: string): Promise<LinkScor
       await tx.execute(sql`
         insert into ${nxt} (n, v)
         with dang as (
-          select coalesce(sum(r.v), 0)::float8 as w
+          select coalesce(sum(r.v order by r.n), 0)::float8 as w
           from ${cur} r join ls_nodes nd on nd.n = r.n
           where nd.outdeg = 0
         ), inc as (
-          select e.dst as n, sum(r.v / nd.outdeg)::float8 as s
+          select e.dst as n, sum(r.v / nd.outdeg order by e.src)::float8 as s
           from ls_edges e
           join ${cur} r on r.n = e.src
           join ls_nodes nd on nd.n = e.src
@@ -195,7 +202,7 @@ export async function deriveLinkScore(db: Db, crawlId: string): Promise<LinkScor
         left join inc on inc.n = nd.n`);
       const delta = (
         await tx.execute<{ delta: number }>(sql`
-          select sum(abs(x.v - r.v))::float8 as delta
+          select sum(abs(x.v - r.v) order by x.n)::float8 as delta
           from ${nxt} x join ${cur} r on r.n = x.n`)
       ).rows[0]?.delta;
       if (delta === undefined || delta === null || !Number.isFinite(Number(delta))) {

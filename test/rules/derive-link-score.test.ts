@@ -392,4 +392,48 @@ describe("deriveLinkScore against the database", () => {
     expect(await run(hi, third, hi)).toBe(100);
     expect(await run(0.2, 0.1, 0.4)).toBe(50);
   });
+
+  // Phase 29e CI: a double sum depends on the order its rows arrive in, and the
+  // plan decides that order. A fresh database plans the first run without
+  // statistics and the next with them, so a re-run differed in the last bits.
+  // Forcing other plans through planner settings reproduces that on any
+  // database; the raw value must not move by a single bit.
+  it("gives bit-identical raw values whatever plan Postgres picks", { timeout: 60_000 }, async () => {
+    const N = 60;
+    const paths = Array.from({ length: N }, (_, i) => `/p${String(i).padStart(2, "0")}`);
+    const crawlId = await newCrawl();
+    const ids = await addPages(crawlId, paths.map((p) => [p, "ok"] as [string, Kind]));
+    const specs: LinkSpec[] = [];
+    for (let i = 0; i < N; i += 1) {
+      if (i % 11 === 10) continue; // some dangling pages
+      for (let k = 0; k < (i % 13) + 2; k += 1) {
+        const j = (i * 7 + k * 13 + 1) % N;
+        if (j !== i) specs.push({ from: paths[i]!, to: paths[j]! });
+      }
+    }
+    await addLinks(crawlId, ids, specs);
+
+    const planners = [
+      "-c enable_hashagg=off -c enable_hashjoin=off",
+      "-c enable_hashjoin=off -c enable_mergejoin=off",
+      "-c enable_nestloop=off -c enable_hashjoin=off",
+      "-c enable_sort=off -c enable_indexscan=off -c enable_bitmapscan=off",
+      "-c enable_seqscan=off -c enable_hashagg=off",
+    ];
+    await deriveLinkScore(db, crawlId);
+    const baseline = await scores(crawlId);
+    expect(Object.keys(baseline)).toHaveLength(N);
+    for (const options of planners) {
+      const u = new URL(databaseUrl());
+      u.searchParams.set("options", options);
+      const other = createDb(u.toString());
+      try {
+        await db.execute(sql`update pages set link_score_raw = null, link_score = null where crawl_id = ${crawlId}`);
+        await deriveLinkScore(other, crawlId);
+      } finally {
+        await closeDb(other);
+      }
+      expect(await scores(crawlId), options).toEqual(baseline);
+    }
+  });
 });
