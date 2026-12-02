@@ -66,11 +66,15 @@ credentials are stored under; the database never holds it. `/healthz`, `/readyz`
 `/metrics` answer before authentication on the API and each worker.
 
 `ARIADNE_DB_POOL_MAX` (default 14) is the size of each process's main Postgres connection
-pool. Each process opens up to `ARIADNE_DB_POOL_MAX` + 1 connections: the extra one is a
-dedicated heartbeat (liveness) connection, so a saturated main pool cannot make a live
-process look dead. Size Postgres `max_connections` for processes x (`ARIADNE_DB_POOL_MAX` + 1).
+pool. Beside it each process holds a dedicated heartbeat (liveness) connection, so a
+saturated main pool cannot make a live process look dead, and `api:serve` and
+`worker:serve` also open the scheduler's own session: up to `ARIADNE_DB_POOL_MAX` + 2
+connections for those, + 1 for `mcp:serve`. Size Postgres `max_connections` for the sum.
 `ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` cap synchronous `crawl_rules` /
-`crawl_render` passes per process and per tenant (`docs/deploy.md`).
+`crawl_render` passes per process and per tenant. Boot refuses a pool the runs cannot fit
+(4 clients per run, 2 reserved): `ARIADNE_API_MAX_RUNS` × 4 + 2 and
+`ARIADNE_WORKER_CONCURRENCY` × 4 + 2 must each be ≤ `ARIADNE_DB_POOL_MAX`, so a worker at
+concurrency 4 or more needs the pool raised (`docs/deploy.md`).
 
 Schedules (Phase 28c): `schedule_create` fires a crawl on a five-field cron in an IANA
 zone, then the rules (and a render pass if asked), so fired crawls can be compared;

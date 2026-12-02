@@ -24,7 +24,7 @@
  * when it closes.
  *
  * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 14; the
- * process opens up to one more connection for its heartbeat).
+ * process opens up to two more connections, its heartbeat's and the scheduler's).
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";

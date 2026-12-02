@@ -30,9 +30,17 @@ unchanged. `crawl_rules` and `crawl_render` gain two refusals, both additive cod
   (`SERVER_BUSY`), then the crawl's own busy check (`CONFLICT`) and, for a render, the
   host (`HOST_BUSY`), then the tenant (`TENANT_BUSY`).
 - **Environment:** `ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` on `api:serve`
-  and stdio `mcp:serve`; a bad value is a boot error (`docs/deploy.md`).
-- **Pinned** by `test/api/run-caps.test.ts`, `test/api/run-slots.test.ts` and
-  `test/db/pool-budget.test.ts`.
+  and stdio `mcp:serve`, and `ARIADNE_DB_POOL_MAX` (default 14) on every process; a bad
+  value is a boot error. `api:serve` refuses to start unless
+  `ARIADNE_API_MAX_RUNS` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`, and `worker:serve` unless
+  `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX` (4 main-pool clients per
+  pass or job at its measured peak, 2 kept free); `docs/deploy.md` has the arithmetic.
+- **Pool gauges on `/metrics`:** `ariadne_db_pool_total`, `ariadne_db_pool_idle` and
+  `ariadne_db_pool_waiting`, the process's main-pool connections open, idle, and the
+  queries waiting for one, read at scrape time, labelled `role` only (`api` or `worker`).
+  The stdio MCP server serves no `/metrics` and registers none.
+- **Pinned** by `test/api/run-caps.test.ts`, `test/api/run-slots.test.ts`,
+  `test/db/pool-budget.test.ts` and `test/ops/metrics.test.ts`.
 
 **What Phases 29c and 29e have changed here so far: the link graph is summarised per page, and
 two crawls can be diffed field by field.** Three tools and three routes are added
