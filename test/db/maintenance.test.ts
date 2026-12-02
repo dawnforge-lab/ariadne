@@ -28,9 +28,16 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await closeDb(other);
-  await closeDb(db);
-  await role.drop();
+  // Drop the role whatever the closes do; then surface a close error.
+  let closeError: unknown;
+  try {
+    if (other !== undefined) await closeDb(other);
+    if (db !== undefined) await closeDb(db);
+  } catch (error) {
+    closeError = error;
+  }
+  if (role !== undefined) await role.drop();
+  if (closeError !== undefined) throw closeError;
 });
 
 describe("maintenanceBlockers", () => {
@@ -61,6 +68,34 @@ describe("maintenanceBlockers", () => {
     } finally {
       await admin.query(`revoke "${owner}" from "${role.name}"`);
       await admin.end();
+    }
+  });
+
+  it("a member of the TABLE owner's role may maintain (owner and database owner differ)", async () => {
+    const ownerRole = await createNoMaintainRole();
+    const schema = `ariadne_test_empty_${randomBytes(6).toString("hex")}`;
+    const admin = new pg.Client({ connectionString: databaseUrl() });
+    await admin.connect();
+    let scoped: Db | undefined;
+    try {
+      await admin.query(`create schema "${schema}"`);
+      await admin.query(`create table "${schema}".pages (id int)`);
+      await admin.query(`alter table "${schema}".pages owner to "${ownerRole.name}"`);
+      await admin.query(`grant usage on schema "${schema}" to "${role.name}"`);
+      const url = new URL(role.url);
+      url.searchParams.set("options", `-c search_path=${schema}`);
+      scoped = createDb(url.toString());
+      expect(await maintenanceBlockers(scoped, ["pages"])).toEqual([{ table: "pages", owner: ownerRole.name }]);
+      await admin.query(`grant "${ownerRole.name}" to "${role.name}"`);
+      expect(await maintenanceBlockers(scoped, ["pages"])).toEqual([]);
+    } finally {
+      try {
+        if (scoped !== undefined) await closeDb(scoped);
+      } finally {
+        await admin.query(`drop schema if exists "${schema}" cascade`);
+        await admin.end();
+        await ownerRole.drop();
+      }
     }
   });
 

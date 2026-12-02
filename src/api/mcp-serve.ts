@@ -23,7 +23,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { messageOf } from "../errors.js";
+import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { assertHeapCap } from "../runtime/heap-cap.js";
 import { loadMcpConfig } from "./config.js";
@@ -64,7 +64,7 @@ try {
   });
   await mcp.connect(new StdioServerTransport());
 } catch (error) {
-  console.error(`ariadne mcp: cannot start — ${messageOf(error)}`);
+  console.error(`ariadne mcp: cannot start — ${describeError(error)}`);
   if (db !== undefined) await closeDb(db);
   process.exit(1);
 }

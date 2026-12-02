@@ -24,15 +24,31 @@ export async function createNoMaintainRole(): Promise<NoMaintainRole> {
   if (!adminUrl) throw new Error("DATABASE_URL must be set for db tests (no fallback)");
   const name = `ariadne_test_nomaint_${randomBytes(6).toString("hex")}`;
   const password = randomBytes(16).toString("hex");
+  async function drop(): Promise<void> {
+    const cleanup = new pg.Client({ connectionString: adminUrl });
+    await cleanup.connect();
+    try {
+      await cleanup.query(`drop owned by ${quoteIdent(name)}`);
+      await cleanup.query(`drop role ${quoteIdent(name)}`);
+    } finally {
+      await cleanup.end();
+    }
+  }
   const admin = new pg.Client({ connectionString: adminUrl });
   await admin.connect();
+  let created = false;
   try {
     const { rows } = await admin.query<{ db: string }>("select current_database() as db");
     const dbName = rows[0]?.db;
     if (dbName === undefined) throw new Error("current_database() returned no row");
     await admin.query(`create role ${quoteIdent(name)} login password '${password}'`);
+    created = true;
     await admin.query(`grant connect on database ${quoteIdent(dbName)} to ${quoteIdent(name)}`);
     await admin.query(`grant usage on schema public to ${quoteIdent(name)}`);
+  } catch (error) {
+    // The role exists but setup failed: do not leave it behind.
+    if (created) await drop();
+    throw error;
   } finally {
     await admin.end();
   }
@@ -42,15 +58,6 @@ export async function createNoMaintainRole(): Promise<NoMaintainRole> {
   return {
     name,
     url: url.toString(),
-    async drop() {
-      const cleanup = new pg.Client({ connectionString: adminUrl });
-      await cleanup.connect();
-      try {
-        await cleanup.query(`drop owned by ${quoteIdent(name)}`);
-        await cleanup.query(`drop role ${quoteIdent(name)}`);
-      } finally {
-        await cleanup.end();
-      }
-    },
+    drop,
   };
 }

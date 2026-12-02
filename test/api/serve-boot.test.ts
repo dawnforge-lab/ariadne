@@ -4,6 +4,7 @@
  * entrypoints, under a throwaway role of this file's own.
  */
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { registerTestChild } from "../setup/child-reaper.js";
@@ -21,10 +22,10 @@ afterAll(async () => {
   await role.drop();
 });
 
-async function boot(script: string, env: Record<string, string>): Promise<{ code: number | null; stderr: string; stdout: string }> {
+async function boot(script: string, env: Record<string, string>, databaseUrl: string = role.url): Promise<{ code: number | null; stderr: string; stdout: string }> {
   const proc = spawn(process.execPath, [HEAP_CAP_NODE_FLAG, "--import", "tsx", script], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, ...HEAP_CAP_TEST_ENV, DATABASE_URL: role.url, ARIADNE_CREDENTIALS_KEY: TEST_CREDENTIAL_KEY_ENV, ...env },
+    env: { PATH: process.env.PATH, ...HEAP_CAP_TEST_ENV, DATABASE_URL: databaseUrl, ARIADNE_CREDENTIALS_KEY: TEST_CREDENTIAL_KEY_ENV, ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   registerTestChild(proc);
@@ -57,6 +58,34 @@ describe("boot under a role that cannot maintain the tables", () => {
       new RegExp(`^ariadne ${which}: cannot start — role '.+' cannot VACUUM\\/ANALYZE: pages`, "m"),
     );
     expect(ran.stderr).not.toMatch(/listening|serving on/);
+    expect(ran.stdout).toBe("");
+  }, 90_000);
+});
+
+/** A local port nothing listens on: bind to 0, read it, close. */
+async function closedPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("no port bound");
+  await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+  return address.port;
+}
+
+describe("boot against a database that is not there", () => {
+  it.each([
+    ["api", "src/api/serve.ts", { ARIADNE_API_TOKEN: "api-token-boot-test-0123456789", ARIADNE_API_PORT: "0", ARIADNE_ALLOWED_DOMAINS: "127.0.0.1" }],
+    ["worker", "src/worker/serve.ts", { ARIADNE_WORKER_HTTP_PORT: "0", ARIADNE_ALLOWED_DOMAINS: "127.0.0.1" }],
+    ["mcp", "src/api/mcp-serve.ts", { ARIADNE_TENANT: "local", ARIADNE_ALLOWED_DOMAINS: "127.0.0.1" }],
+  ])("%s says ECONNREFUSED in one cannot-start line", async (which, script, env) => {
+    const url = new URL(role.url);
+    url.hostname = "127.0.0.1";
+    url.port = String(await closedPort());
+    const ran = await boot(script, env, url.toString());
+    expect(ran.code).toBe(1);
+    expect(ran.stderr).toMatch(new RegExp(`^ariadne ${which}: cannot start — .*ECONNREFUSED`, "m"));
+    expect(ran.stderr.split("\n").filter((l) => l.includes("cannot start"))).toHaveLength(1);
+    expect(ran.stderr.trim().split("\n")).toHaveLength(1);
     expect(ran.stdout).toBe("");
   }, 90_000);
 });

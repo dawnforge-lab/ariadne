@@ -25,7 +25,7 @@
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { messageOf } from "../errors.js";
+import { describeError } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { ReaperLoop } from "../worker/reaper-loop.js";
 import { timingWith } from "../worker/timing.js";
@@ -100,7 +100,7 @@ try {
 
   bound = await api.listen(config.port, process.env["ARIADNE_API_HOST"] ?? "127.0.0.1");
 } catch (error) {
-  console.error(`ariadne api: cannot start — ${messageOf(error)}`);
+  console.error(`ariadne api: cannot start — ${describeError(error)}`);
   if (db !== undefined) await closeDb(db);
   process.exit(1);
 }

@@ -34,7 +34,7 @@
  */
 import { closeDb, createDb } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { messageOf } from "../errors.js";
+import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { parseAllowedDomains } from "../api/config.js";
 import { parseTenantMaxRunning } from "./runner.js";
@@ -110,7 +110,7 @@ let config: WorkerEnv;
 try {
   config = loadWorkerEnv(process.env);
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${messageOf(error)}`);
+  console.error(`ariadne worker: cannot start — ${describeError(error)}`);
   process.exit(1);
 }
 
@@ -133,7 +133,7 @@ try {
     scheduler: true,
   });
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${messageOf(error)}`);
+  console.error(`ariadne worker: cannot start — ${describeError(error)}`);
   await closeDb(db);
   process.exit(1);
 }
