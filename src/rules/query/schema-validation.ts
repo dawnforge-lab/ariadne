@@ -30,7 +30,9 @@
  * returns the first `caps.listing` pages, so RAM is O(listing cap x blocks per
  * page), never O(blocks in the crawl). The id lists (`definedIds`,
  * `unresolved`) are the large part of a verdict — up to `MAX_BLOCK_ID_CHARS` a
- * block — so only the rule that reads them selects them (`readsIds`).
+ * block — so only the rule that reads them selects them (`readsIds`). The pages
+ * are read in keyset batches under `SCHEMA_VALIDATION_READ_CHARS` (29f), so one
+ * select never holds more than that budget plus one page.
  *
  * **A block with no verdict is an error, not a clean block.** A null
  * `validation_jsonb` on a judged page means the derivation did not run. Reading
@@ -41,6 +43,7 @@ import { sql, type SQL } from "drizzle-orm";
 
 import { MAX_STRUCTURED_DATA_BLOCKS } from "../../crawl/parse/page-analyzer.js";
 import type { Db } from "../../db/client.js";
+import { SCHEMA_VALIDATION_READ_CHARS } from "../derive/schema-validation.js";
 import { JUDGED, queryFinding, type RuleIdentity } from "../helpers.js";
 import { copyFor } from "../registry/copy/index.js";
 import {
@@ -61,6 +64,9 @@ import {
 import { assertCrawl, capsOr, limitTo, noteTruncation } from "./crawl-evidence.js";
 import { v4Gate } from "./page-facts.js";
 import { judgementOr } from "../registry/types.js";
+
+/** Pages a per-page rule's select reads at most (before the byte budget cuts it shorter). */
+const PER_PAGE_BATCH = 500;
 
 const CATEGORY = "structured-data" as const;
 
@@ -291,8 +297,9 @@ async function perPageFindings(
   crawlId: string,
   caps: RuleCaps,
   spec: PerPageSpec,
+  readChars: number = SCHEMA_VALIDATION_READ_CHARS,
 ): Promise<Finding[]> {
-  const ruleId = spec.identity.id;
+    const ruleId = spec.identity.id;
   await assertCrawl(db, crawlId, ruleId);
   if (spec.needsV4 === true && !(await v4Gate(db, crawlId)).recorded) return [];
 
@@ -305,38 +312,84 @@ async function perPageFindings(
     spec.readsIds === true
       ? sql`sd.validation_jsonb`
       : sql`(sd.validation_jsonb - 'definedIds' - 'unresolved')`;
-  const result = await db.execute<{
-    page_id: string;
-    url: string;
-    blocks: BlockRow[];
-    has_parse_errors: boolean;
-    total_matches: number;
-  }>(sql`
-    select p.id as page_id, p.url,
-           jsonb_agg(
-             jsonb_build_object(
-               'id', sd.id, 'format', sd.format, 'validation', ${verdict},
-               'stale', sd.validation_jsonb is not null and ${staleBlob(sql`sd.validation_jsonb`)})
-             order by sd.id
-           ) as blocks,
-           (p.structured_data_parse_errors > 0
-             or coalesce(p.structured_data_microdata_errors, 0) > 0) as has_parse_errors,
-           count(*) over ()::int as total_matches
+  // The pages the rule selects, grouped and filtered by `hasProblems`.
+  const selected = (crawlId_: string): SQL => sql`
     from pages p
-    join structured_data sd on sd.crawl_id = ${crawlId} and sd.page_id = p.id
-    where p.crawl_id = ${crawlId}
-      and ${JUDGED("p")}
-    group by p.id, p.url, p.structured_data_parse_errors, p.structured_data_microdata_errors
+    join structured_data sd on sd.crawl_id = ${crawlId_} and sd.page_id = p.id
+    where p.crawl_id = ${crawlId_}
+      and ${JUDGED("p")}`;
+  const having = sql`
     having bool_or(
       sd.validation_jsonb is null
       or ${staleBlob(sql`sd.validation_jsonb`)}
       or ${spec.hasProblems(crawlId)}
-    )
-    order by p.url
-    ${limitTo(caps.listing)}`);
+    )`;
 
+  // The exact total, from one count over the same selection (the paged selects
+  // below stop at the listing cap, so they cannot count what they do not read).
+  const counted = await db.execute<{ total: number }>(sql`
+    select count(*)::int as total from (
+      select p.id
+      ${selected(crawlId)}
+      group by p.id
+      ${having}
+    ) m`);
+  const total = counted.rows[0]!.total;
+
+  // Selected pages are read in keyset order on `(p.url, p.id)`, at most
+  // `PER_PAGE_BATCH` a select, cut to the prefix whose running size (the page's
+  // blocks as the driver receives them, plus its URL) stays under `readChars`:
+  // the first page always, since its running total less its own size is 0 (the
+  // derive's form, deriveSchemaValidation). The inner limit bounds the server's
+  // work to one batch. Reading stops once the listing cap is reached.
+  const rows: {
+    page_id: string;
+    url: string;
+    blocks: BlockRow[];
+    has_parse_errors: boolean;
+  }[] = [];
+  let after: SQL = sql``;
+  while (caps.listing === null || rows.length < caps.listing) {
+    const want = caps.listing === null ? PER_PAGE_BATCH : Math.min(PER_PAGE_BATCH, caps.listing - rows.length);
+    const batch = await db.execute<{
+      page_id: string;
+      url: string;
+      blocks: BlockRow[];
+      has_parse_errors: boolean;
+    }>(sql`
+      select w.page_id, w.url, w.blocks, w.has_parse_errors
+      from (
+        select b.*, sum(b.size) over (order by b.url, b.page_id) as running
+        from (
+          select g.*, octet_length(g.blocks::text) + octet_length(g.url) as size
+          from (
+            select p.id as page_id, p.url,
+                   jsonb_agg(
+                     jsonb_build_object(
+                       'id', sd.id, 'format', sd.format, 'validation', ${verdict},
+                       'stale', sd.validation_jsonb is not null and ${staleBlob(sql`sd.validation_jsonb`)})
+                     order by sd.id
+                   ) as blocks,
+                   (p.structured_data_parse_errors > 0
+                     or coalesce(p.structured_data_microdata_errors, 0) > 0) as has_parse_errors
+            ${selected(crawlId)}
+              ${after}
+            group by p.id, p.url, p.structured_data_parse_errors, p.structured_data_microdata_errors
+            ${having}
+            order by p.url, p.id
+            limit ${want}
+          ) g
+        ) b
+      ) w
+      where w.running - w.size < ${readChars}
+      order by w.url, w.page_id`);
+    if (batch.rows.length === 0) break;
+    rows.push(...batch.rows);
+    const last = batch.rows[batch.rows.length - 1]!;
+    after = sql`and (p.url, p.id) > (${last.url}, ${last.page_id})`;
+  }
   const findings: Finding[] = [];
-  for (const row of result.rows) {
+  for (const row of rows) {
     const parsed: { format: string; validation: BlockView }[] = [];
     for (const block of row.blocks) {
       if (block.validation === null || block.validation === undefined) {
@@ -394,7 +447,7 @@ async function perPageFindings(
       }),
     );
   }
-  return noteTruncation(findings, result.rows[0]?.total_matches ?? 0);
+  return noteTruncation(findings, total);
 }
 
 /**
@@ -581,6 +634,10 @@ const SPECS = {
     },
   },
 } satisfies Record<string, PerPageSpec>;
+
+/** The per-page specs and reader, for the paging test (the module has no other test export). */
+export const perPageSpecsForTest = SPECS;
+export const perPageFindingsForTest = perPageFindings;
 
 const PROBLEMS_COLUMN = { key: "problems", label: "Problems" };
 const COUNT_COLUMN = { key: "problemCount", label: "Problem Count" };
