@@ -36,9 +36,10 @@
  *     and a profile's own budget (Shopify 60 s) still applies when it is
  *     larger (`renderNavigationBudgetMs`). A close that times out (Phase 29f
  *     G5) is that page's `close timeout:` row, and the worker relaunches the
- *     browser before it leases again — at most `RENDER_MAX_RELAUNCHES` times a
- *     pass; past that, or when a relaunch fails, the pass records why in
- *     `crawls.render_launch_error` and fails.
+ *     browser before it leases again (not once the pass has stopped) — at most
+ *     `RENDER_MAX_RELAUNCHES` times a pass; past that, or when a relaunch
+ *     fails, the pass fails, and when that failure is what stopped it, records
+ *     why in `crawls.render_launch_error`.
  *  4. **Record.** Every render — successful or failed — is written to its page
  *     row and its frontier row is completed in the SAME transaction, then the
  *     pass writes its count to `crawls.render_pass_count` (and its relaunches
@@ -94,7 +95,7 @@ import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
 import { crawls } from "../../db/schema.js";
-import { detailOf } from "../../errors.js";
+import { describeError } from "../../errors.js";
 import {
   completeUrls,
   frontierCounts,
@@ -802,10 +803,10 @@ export async function runRenderPass(
     // own honest row before the pass records why it stopped, closes the
     // browser and rejects — never after, on a browser closed under it, as a
     // failure that is not the page's. Each in-flight render is bounded by its
-    // deadline and the close bound. The first failure is the pass's error; a
-    // different one from another worker is logged, never dropped.
+    // deadline and the close bound. One failure is the pass's error; several
+    // distinct ones are thrown together (an AggregateError, the first first),
+    // never one of them only logged.
     const stopped: Array<{ error: unknown }> = [];
-    const log = opts.log ?? ((line: string) => console.error(line));
     const workers = Array.from({ length: profiled.renderConcurrency }, (_, i) => {
       const workerId = `render_${crawlId}_${i}`;
       workerIds.push(workerId);
@@ -826,26 +827,28 @@ export async function runRenderPass(
           requests.unpacedNetwork += result.unpacedNetworkRequests;
         },
       ).catch((error: unknown) => {
-        const first = stopped[0];
-        if (first === undefined) {
-          stopped.push({ error });
-        } else if (error !== first.error) {
-          log(
-            `render pass ${crawlId}: worker ${workerId} also failed after the pass had ` +
-              `stopped on another worker's error: ${detailOf(error)}`,
-          );
-        }
+        // A failed relaunch is thrown to every worker that asks after it: one error, once.
+        if (!stopped.some((s) => s.error === error)) stopped.push({ error });
       });
     });
     await Promise.all(workers);
     const stoppedOn = stopped[0];
     if (stoppedOn !== undefined) {
-      const error = stoppedOn.error;
+      const error =
+        stopped.length === 1
+          ? stoppedOn.error
+          : new AggregateError(
+              stopped.map((s) => s.error),
+              `runRenderPass: ${stopped.length} render workers failed; the first: ${describeError(stoppedOn.error)}`,
+            );
       // A BROWSER THAT COULD NOT BE RELAUNCHED (Phase 29f G5) is recorded on
       // the crawl the way a pass that could not launch is: a classified
       // sentence `render.coverage` reads as `failed`, with this pass's
-      // relaunch count beside it. The selection's unrendered rows stay pending.
-      if (renderer.relaunchFailed) {
+      // relaunch count beside it — but only when that failure is what stopped
+      // the pass. A relaunch that failed after another worker had already
+      // stopped it is a member of the pass's error, not its cause.
+      // The selection's unrendered rows stay pending.
+      if (renderer.isRelaunchFailure(stoppedOn.error)) {
         try {
           await db
             .update(crawls)
@@ -1240,7 +1243,11 @@ async function runWorker(
     // A close that timed out (Phase 29f G5): the page's row is written, and the
     // browser is replaced before this worker leases again. Single-flight, so
     // workers whose closes hung together share one relaunch. Outside every
-    // transaction: a relaunch holds no database client.
-    if (result.error?.startsWith(CLOSE_TIMEOUT_PREFIX) === true) await renderer.relaunch();
+    // transaction: a relaunch holds no database client. NOT ONCE THE PASS HAS
+    // STOPPED: it is about to close the browser (`PageRenderer.close` closes,
+    // or kills, the one this close timed out on), and a relaunch then could
+    // only launch a browser for nothing — or fail, with an error that is not
+    // the pass's.
+    if (result.error?.startsWith(CLOSE_TIMEOUT_PREFIX) === true && !stop()) await renderer.relaunch();
   }
 }

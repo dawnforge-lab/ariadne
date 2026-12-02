@@ -3078,11 +3078,16 @@ pass: `crawl_render` fails, `renderPassEvidence` reads `"failed"`, and
 `renderLaunchError` is `"the render browser stopped responding to close and could not
 be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. When a pass stops,
 renders already under way finish and keep their own rows first, and no worker starts
-another; pages rendered before it stopped keep their rows, and the pages it had not
-reached stay pending for a later pass. A pass whose renders all finished but whose
-browser will not close at the end keeps its rows and counts, and fails. A browser whose
-close times out is killed (its process is ended), so a stuck browser does not outlive
-the pass. Pinned:
+another render or a relaunch; pages rendered before it stopped keep their rows, and the
+pages it had not reached stay pending for a later pass. A pass stopped by something
+else (a defect of ours) does not write the relaunch sentence, even when a relaunch
+already under way fails after it; the failures are reported together. A pass whose
+renders all finished but whose browser will not close at the end keeps its rows and
+counts, and fails. A browser whose close times out is killed (its process is ended),
+so a stuck browser does not outlive the pass — except a browser whose process id could
+not be read at launch (no answer within 10 s is a failed launch): that browser is
+closed, bounded, and if the close times out it cannot be killed, and the launch error
+says so. Pinned:
 `test/crawl/render-close-timeout.test.ts`.
 
 ### 4.6 `pages_query` → `{items: PageRow[], nextCursor}`

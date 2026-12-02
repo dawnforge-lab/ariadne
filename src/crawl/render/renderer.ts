@@ -2222,10 +2222,26 @@ export interface RenderTestFaults {
   hangClose?: (what: RenderClosable) => boolean;
   /** Replaces `RENDER_CLOSE_TIMEOUT_MS` (Phase 29f G5). Read on every close. */
   closeTimeoutMs?: number;
+  /**
+   * Asked as each launch reads the browser's process id (29f final review).
+   * True: that read never settles — nothing is sent — so the read bound
+   * (`RENDER_PID_READ_TIMEOUT_MS`, or `pidReadTimeoutMs`) is what ends the
+   * wait, exactly as with a browser that never answers CDP.
+   */
+  hangPidRead?: () => boolean;
+  /** Replaces `RENDER_PID_READ_TIMEOUT_MS`. Read on every launch. */
+  pidReadTimeoutMs?: number;
 }
 
 /** How long a page, context or browser close may take before it is a close timeout (Phase 29f G5). */
 export const RENDER_CLOSE_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a launch may wait for the browser to name its process id over CDP
+ * (29f final review). A browser that never answers is a failed launch, never a
+ * pass — and an API run slot — held forever.
+ */
+export const RENDER_PID_READ_TIMEOUT_MS = 10_000;
 
 /** How many times one render pass may relaunch its browser after close timeouts (Phase 29f G5). */
 export const RENDER_MAX_RELAUNCHES = 3;
@@ -2641,7 +2657,11 @@ export class PageRenderer {
     ];
     let browser: LaunchedBrowser;
     try {
-      browser = await launchBrowser(launchArgs, options.log ?? ((line) => console.error(line)));
+      browser = await launchBrowser(
+        launchArgs,
+        options.log ?? ((line) => console.error(line)),
+        options.testFaults ?? null,
+      );
     } catch (error) {
       await fence.close();
       throw error;
@@ -3205,6 +3225,15 @@ export class PageRenderer {
   }
 
   /**
+   * Whether `error` is the failed relaunch's own error — the one every later
+   * `render` and `relaunch` throws — so a pass records the relaunch sentence
+   * only when that is what stopped it.
+   */
+  isRelaunchFailure(error: unknown): boolean {
+    return this.relaunchError !== null && this.relaunchError.error === error;
+  }
+
+  /**
    * Replace a browser a close timed out on (Phase 29f G5). A no-op when no
    * close has timed out since the last relaunch.
    *
@@ -3257,7 +3286,7 @@ export class PageRenderer {
     if (old === null) throw new Error("PageRenderer.relaunch: no browser to replace");
     this.browser = null;
     await this.closeBrowser(old);
-    this.browser = await launchBrowser(this.launchArgs, this.opts.log);
+    this.browser = await launchBrowser(this.launchArgs, this.opts.log, this.opts.testFaults);
     this.relaunchCount += 1;
   }
 
@@ -3517,17 +3546,21 @@ async function settleWithin(
 
 /**
  * Launch the render browser with `args` (`PageRenderer.launch` builds them,
- * `relaunch` reuses them) and read its process id. A browser whose process id
- * cannot be read is a failed launch (no fallback: a browser that could not be
- * killed if it wedged is not run): it is closed, bounded, and the reason thrown.
+ * `relaunch` reuses them) and read its process id, bounded by
+ * `RENDER_PID_READ_TIMEOUT_MS`. A browser whose process id cannot be read — the
+ * read failed, or had no answer in time — is a failed launch (no fallback: a
+ * browser that could not be killed if it wedged is not run): it is closed,
+ * bounded, and the reason thrown. A close that times out there cannot kill the
+ * browser (its process id is unknown), and the error says so.
  */
 async function launchBrowser(
   args: readonly string[],
   log: (line: string) => void,
+  faults: RenderTestFaults | null,
 ): Promise<LaunchedBrowser> {
   const browser = await chromium.launch({ headless: true, args: [...args] });
   try {
-    return { browser, pid: await browserProcessId(browser) };
+    return { browser, pid: await boundedProcessId(browser, faults, log) };
   } catch (error) {
     const failed = new Error(
       `the render browser launched but its process id could not be read (${firstLine(error)})`,
@@ -3544,10 +3577,46 @@ async function launchBrowser(
     }
     if (outcome === "timeout") {
       const timeout = new RenderCloseTimeoutError("browser", RENDER_CLOSE_TIMEOUT_MS);
-      throw new AggregateError([failed, timeout], `${failed.message} — and ${timeout.message}`);
+      throw new AggregateError(
+        [failed, timeout],
+        `${failed.message} — and ${timeout.message}; with no process id it could not be killed`,
+      );
     }
     throw failed;
   }
+}
+
+/**
+ * `browserProcessId`, raced against `RENDER_PID_READ_TIMEOUT_MS` (or the test
+ * fault's bound). No answer in time throws; a read that fails after that is
+ * logged — the timeout already failed the launch loudly, the late error is the
+ * operator's detail.
+ */
+async function boundedProcessId(
+  browser: Browser,
+  faults: RenderTestFaults | null,
+  log: (line: string) => void,
+): Promise<number> {
+  const ms = faults?.pidReadTimeoutMs ?? RENDER_PID_READ_TIMEOUT_MS;
+  const reading: Promise<number> =
+    faults?.hangPidRead?.() === true ? new Promise<number>(() => undefined) : browserProcessId(browser);
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+  });
+  let outcome: number | "timeout";
+  try {
+    outcome = await Promise.race([reading, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome === "timeout") {
+    reading.catch((error: unknown) =>
+      log(`render launch: the process-id read that timed out after ${ms} ms then failed: ${detailOf(error)}`),
+    );
+    throw new Error(`SystemInfo.getProcessInfo did not answer within ${ms} ms`);
+  }
+  return outcome;
 }
 
 /**

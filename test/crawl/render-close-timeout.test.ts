@@ -32,6 +32,7 @@ import {
   PageRenderer,
   RENDER_CLOSE_TIMEOUT_MS,
   RENDER_MAX_RELAUNCHES,
+  RENDER_PID_READ_TIMEOUT_MS,
   RenderCloseTimeoutError,
   RenderRelaunchLimitError,
   renderedHtmlFilename,
@@ -451,6 +452,142 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
     TEST_TIMEOUT_MS,
   );
 
+  /**
+   * Two renders that both reach their navigation before either goes on, so
+   * both URLs are leased before anything fails; `second` then decides when the
+   * later one continues.
+   */
+  function navigationBarrier(second: () => Promise<void>): RenderTestFaults["beforePhase"] {
+    let arrivals = 0;
+    let open!: () => void;
+    const both = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return async (phase) => {
+      if (phase !== "navigation") return;
+      const me = ++arrivals;
+      if (me === 2) open();
+      if (me > 2) return;
+      await both;
+      if (me === 2) await second();
+    };
+  }
+
+  it(
+    "a close timeout after another worker's failure relaunches nothing, and the pass throws that failure",
+    async () => {
+      // 29f final review, finding 3a. The first render fails on a release of
+      // ours; the other render is in hand and finishes afterwards with its page
+      // close hung. The pass has stopped: it must not relaunch a browser it is
+      // about to close, and render_launch_error is not a relaunch sentence.
+      const crawlId = await newCrawl(["/static/1", "/static/2"]);
+      const broken = new Error("injected: Fetch.continueRequest refused (the first worker's own failure)");
+      let failedFirst!: () => void;
+      const firstFailed = new Promise<void>((resolve) => {
+        failedFirst = resolve;
+      });
+      let armed = true;
+      let hangNextPage = false;
+      const closes: string[] = [];
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({
+          beforePhase: navigationBarrier(async () => {
+            await firstFailed;
+            // The failed worker's own cleanup is done; the pass has stopped.
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            hangNextPage = true;
+          }),
+          failRelease: () => {
+            if (!armed) return null;
+            armed = false;
+            failedFirst();
+            return broken;
+          },
+          hangClose: (what) => {
+            closes.push(what);
+            if (what !== "page" || !hangNextPage) return false;
+            hangNextPage = false;
+            return true;
+          },
+        }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      // One cause: the bare error, not an aggregate of one.
+      expect(error).toBe(broken);
+      const rows = await Promise.all(["/static/1", "/static/2"].map((path) => pageRow(crawlId, path)));
+      // The render in hand finished and kept its honest row.
+      expect(rows.map((row) => row.renderError)).toContain(PAGE_TIMEOUT_TEXT);
+      // No relaunch: the only browser close is the pass's own final one.
+      expect(closes.filter((what) => what === "browser")).toEqual(["browser"]);
+      expect(await crawlRow(crawlId)).toEqual({
+        renderRelaunches: 0,
+        renderLaunchError: null,
+        renderPassCount: 0,
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a relaunch that fails after another worker stopped the pass is joined to that failure, not recorded as the pass's",
+    async () => {
+      // 29f final review, findings 3b and 3c. One render's page close hangs
+      // and its worker asks for a relaunch, which waits for the other render
+      // in flight; that render then fails on a release of ours, stopping the
+      // pass. The relaunch's close of the old browser times out after it.
+      const crawlId = await newCrawl(["/static/1", "/static/2"]);
+      const broken = new Error("injected: Fetch.continueRequest refused (the pass's first failure)");
+      let askedPageClose!: () => void;
+      const pageCloseAsked = new Promise<void>((resolve) => {
+        askedPageClose = resolve;
+      });
+      let armed = false;
+      let pageCloses = 0;
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({
+          beforePhase: navigationBarrier(async () => {
+            await pageCloseAsked;
+            // The close bound, the row and the relaunch request, with room.
+            await new Promise((resolve) => setTimeout(resolve, CLOSE_MS + 800));
+            armed = true;
+          }),
+          failRelease: () => {
+            if (!armed) return null;
+            armed = false;
+            return broken;
+          },
+          hangClose: (what) => {
+            if (what === "browser") return true;
+            if (what !== "page" || ++pageCloses !== 1) return false;
+            askedPageClose();
+            return true;
+          },
+        }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(AggregateError);
+      const members = (error as AggregateError).errors;
+      expect(members).toHaveLength(2);
+      expect(members[0]).toBe(broken);
+      expect(members[1]).toBeInstanceOf(RenderCloseTimeoutError);
+      expect((members[1] as RenderCloseTimeoutError).what).toBe("browser");
+      const row = await crawlRow(crawlId);
+      expect(row.renderLaunchError).toBeNull();
+      expect(row.renderRelaunches).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it(
     "a final close that times out throws after the pass's rows and counts are written",
     async () => {
@@ -572,6 +709,91 @@ describe("a browser whose close times out is killed (fix round 1, Important 2)",
         await expectGone(pid);
       } finally {
         // Nothing left to close but the fence: the abandoned browser is not closed twice.
+        await renderer.close();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+describe("the launch's process-id read is bounded (29f final review, finding 4)", () => {
+  let site: Site;
+  /** The injected read bound. */
+  const PID_READ_MS = 200;
+  const UNREAD_TEXT =
+    "the render browser launched but its process id could not be read " +
+    `(SystemInfo.getProcessInfo did not answer within ${PID_READ_MS} ms)`;
+
+  beforeAll(async () => {
+    site = await startSite();
+  }, 120_000);
+
+  afterAll(async () => {
+    await site.close();
+  });
+
+  function launch(faults: RenderTestFaults) {
+    return PageRenderer.launch({
+      origin: site.base,
+      htmlDir: null,
+      imageDimensions: null,
+      accessibility: false,
+      userAgent: "AriadneBot/0.1 (render pid read test)",
+      perHostDelayMs: 0,
+      settleMs: SETTLE_MS,
+      allowPrivate: true,
+      testFaults: { closeTimeoutMs: CLOSE_MS, pidReadTimeoutMs: PID_READ_MS, ...faults },
+    });
+  }
+
+  it("pins the read bound", () => {
+    expect(RENDER_PID_READ_TIMEOUT_MS).toBe(10_000);
+  });
+
+  it(
+    "a browser that never answers the read is a failed launch, not a hang",
+    async () => {
+      const error = await launch({ hangPidRead: () => true }).then(
+        (renderer) => renderer,
+        (e: unknown) => e,
+      );
+      if (error instanceof PageRenderer) {
+        await error.close();
+        throw new Error("the launch succeeded with a process-id read that never answered");
+      }
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(UNREAD_TEXT);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a relaunch whose read never answers fails the relaunch, not hangs it",
+    async () => {
+      let hangPage = true;
+      let hangRead = false;
+      const renderer = await launch({
+        hangPidRead: () => hangRead,
+        hangClose: (what) => {
+          if (what !== "page" || !hangPage) return false;
+          hangPage = false;
+          return true;
+        },
+      });
+      try {
+        const hung = await renderer.render(`${site.base}/static/p`);
+        expect(hung.error).toBe(PAGE_TIMEOUT_TEXT);
+        hangRead = true;
+
+        const error = await renderer.relaunch().then(
+          () => null,
+          (e: unknown) => e,
+        );
+
+        expect((error as Error).message).toBe(UNREAD_TEXT);
+        expect(renderer.relaunchFailed).toBe(true);
+        expect(renderer.browserProcessId).toBeNull();
+      } finally {
         await renderer.close();
       }
     },
