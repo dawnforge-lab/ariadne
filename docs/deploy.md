@@ -32,7 +32,7 @@ Common: `ARIADNE_HEAP_MB` (see Heap cap), `DATABASE_URL` (Postgres 16+), `ARIADN
 
 Every process (API, worker, MCP): `ARIADNE_DB_POOL_MAX` (default 14), the size of its main Postgres connection pool. Beside it, each process holds a dedicated heartbeat (liveness) connection, so a saturated main pool cannot make a live process look dead, and every API and worker process also opens the scheduler's own session (see The scheduler). So an API or worker process opens up to `ARIADNE_DB_POOL_MAX` + 2 connections and a stdio MCP process up to `ARIADNE_DB_POOL_MAX` + 1: size Postgres `max_connections` for the sum. A bad value is a boot error.
 
-**The boot pool budget (Phase 29f).** A process refuses to start when the runs it may hold at once cannot fit its main pool. Each run is counted at its measured peak, 4 main-pool clients (a render pass holds one per render worker; a worker job peaks at its render link), and 2 clients stay free (an HTTP read and the reaper):
+**The boot pool budget (Phase 29f).** An API or worker process refuses to start when the runs it may hold at once cannot fit its main pool. Each run is counted at its measured peak, 4 main-pool clients (a render pass holds one per render worker; a worker job peaks at its render link), and 2 clients stay free (an HTTP read and the reaper). The stdio MCP server is not checked (a plan ruling: the design names the API and the worker only):
 
 - API: `ARIADNE_API_MAX_RUNS` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`. The defaults fit exactly: 3 × 4 + 2 = 14.
 - Worker: `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`. Concurrency 1 needs 6, 2 needs 10, 3 needs 14.

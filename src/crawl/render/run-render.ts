@@ -95,7 +95,6 @@ import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
 import { crawls } from "../../db/schema.js";
-import { describeError } from "../../errors.js";
 import {
   completeUrls,
   frontierCounts,
@@ -769,7 +768,7 @@ export async function runRenderPass(
     try {
       await db
         .update(crawls)
-        .set({ renderLaunchError: describeLaunchFailure(error, launchStage) })
+        .set({ renderLaunchError: describeLaunchFailure(error, launchStage), renderRelaunches: 0 })
         .where(eq(crawls.id, crawlId));
     } catch (writeError) {
       // Loud, and the true cause survives: both errors surface together.
@@ -790,9 +789,13 @@ export async function runRenderPass(
   /** What stopped the pass, if anything did; thrown once the renderer is closed. */
   let passError: { error: unknown } | null = null;
   try {
-    // The browser is up: clear a reason an earlier pass left. Inside the try so
-    // a failed write still closes the renderer.
-    await db.update(crawls).set({ renderLaunchError: null }).where(eq(crawls.id, crawlId));
+    // The browser is up: clear a reason and a relaunch count an earlier pass
+    // left, so both columns always describe this pass, however it ends.
+    // Inside the try so a failed write still closes the renderer.
+    await db
+      .update(crawls)
+      .set({ renderLaunchError: null, renderRelaunches: 0 })
+      .where(eq(crawls.id, crawlId));
     // STEP 3. `profiled.renderConcurrency` workers, each leasing one URL at a
     // time. One at a time rather than a batch: a batch leased and then rendered serially holds
     // its last URL's lease for the whole batch, and a worker that dies loses
@@ -839,7 +842,7 @@ export async function runRenderPass(
           ? stoppedOn.error
           : new AggregateError(
               stopped.map((s) => s.error),
-              `runRenderPass: ${stopped.length} render workers failed; the first: ${describeError(stoppedOn.error)}`,
+              `runRenderPass: ${stopped.length} render workers failed`,
             );
       // A BROWSER THAT COULD NOT BE RELAUNCHED (Phase 29f G5) is recorded on
       // the crawl the way a pass that could not launch is: a classified
@@ -1212,8 +1215,11 @@ async function runWorker(
   checkpoint: () => Promise<void>,
   onResult: (result: RenderResult) => void,
 ): Promise<void> {
+  // A function, not a property read: the signal is aborted from outside, across
+  // the awaits below, so its state is read afresh each time.
+  const aborted = (): boolean => signal?.aborted === true;
   for (;;) {
-    if (signal?.aborted === true || stop()) return;
+    if (aborted() || stop()) return;
 
     const leased = await leaseRenderUrls(
       db,
@@ -1244,10 +1250,12 @@ async function runWorker(
     // browser is replaced before this worker leases again. Single-flight, so
     // workers whose closes hung together share one relaunch. Outside every
     // transaction: a relaunch holds no database client. NOT ONCE THE PASS HAS
-    // STOPPED: it is about to close the browser (`PageRenderer.close` closes,
-    // or kills, the one this close timed out on), and a relaunch then could
-    // only launch a browser for nothing — or fail, with an error that is not
-    // the pass's.
-    if (result.error?.startsWith(CLOSE_TIMEOUT_PREFIX) === true && !stop()) await renderer.relaunch();
+    // STOPPED (another worker failed, or the pass was aborted): it is about to
+    // close the browser (`PageRenderer.close` closes, or kills, the one this
+    // close timed out on), and a relaunch then could only launch a browser for
+    // nothing — or fail, with an error that is not the pass's.
+    if (result.error?.startsWith(CLOSE_TIMEOUT_PREFIX) === true && !aborted() && !stop()) {
+      await renderer.relaunch();
+    }
   }
 }

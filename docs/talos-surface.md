@@ -1,6 +1,6 @@
 # The Ariadne surface Talos codes against
 
-**Status:** the contract as of Phase 29e (ruleset 0.29.0, migrations 0000–0061,
+**Status:** the contract as of Phase 29f (ruleset 0.29.0, migrations 0000–0062,
 38 MCP tools / 38 HTTP routes; every column label in this document is served
 under the ruleset version the engine reports — `rules_catalog`'s
 `rulesetVersion`, which the metric-table pass moves).
@@ -3085,11 +3085,16 @@ close of the old browser also times out, or a relaunch whose launch fails stops 
 pass: `crawl_render` fails, `renderPassEvidence` reads `"failed"`, and
 `renderLaunchError` is `"the render browser stopped responding to close and could not
 be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. When a pass stops,
-renders already under way finish and keep their own rows first, and no worker starts
-another render or a relaunch; pages rendered before it stopped keep their rows, and the
-pages it had not reached stay pending for a later pass. A pass stopped by something
-else (a defect of ours) does not write the relaunch sentence, even when a relaunch
-already under way fails after it; the failures are reported together. A pass whose
+renders already under way finish and keep their own rows first, no worker leases
+another page, and a render that finishes after the stop asks for no relaunch; pages
+rendered before it stopped keep their rows, and the pages it had not reached stay
+pending for a later pass. A relaunch asked for before the stop (by a render leased and
+finished before it) may still run, so that its page is recorded honestly; if it fails,
+its failure joins the pass's error. A pass stopped by something else (a defect of ours)
+does not write the relaunch sentence, even when such a relaunch fails after it; the
+failures are reported together. Each pass sets `relaunches` to 0 when it starts (or
+fails to launch) and to its own count when it ends or stops on a failed relaunch, so
+the value never carries an earlier pass's count; a pass stopped by anything else reads 0. A pass whose
 renders all finished but whose browser will not close at the end keeps its rows and
 counts, and fails. A browser whose close times out is killed (its process is ended),
 so a stuck browser does not outlive the pass — except a browser whose process id could

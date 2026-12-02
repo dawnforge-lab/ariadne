@@ -75,9 +75,10 @@ export const RENDER_RUN_PEAK_CLIENTS = 4;
 export const WORKER_JOB_PEAK_CLIENTS = 4;
 
 /**
- * Refuse, at boot, settings whose runs cannot fit the main pool. API (and
- * stdio MCP): `runs` passes at the larger of the rules and render peaks, plus
- * the reserve. Worker: `runs` (its concurrency) jobs at the job peak, plus the
+ * Refuse, at boot, settings whose runs cannot fit the main pool. Only the API
+ * and the worker call it; the stdio MCP server is not checked (plan ruling).
+ * API: `runs` passes at the larger of the rules and render peaks, plus the
+ * reserve. Worker: `runs` (its concurrency) jobs at the job peak, plus the
  * reserve. The sentence names both variables and the arithmetic.
  */
 export function assertPoolBudget(role: "api" | "worker", input: { runs: number; poolMax: number }): void {

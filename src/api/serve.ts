@@ -30,7 +30,7 @@ import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
 import { assertPoolBudget, parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
-import { describeError } from "../errors.js";
+import { describeError, detailOf } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { ReaperLoop } from "../worker/reaper-loop.js";
 import { timingWith } from "../worker/timing.js";
@@ -158,14 +158,14 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     api.service
       .stopScheduler()
       .catch((error: unknown) => {
-        console.error(`ariadne api: the scheduler did not stop cleanly — ${String(error)}`);
+        console.error(`ariadne api: the scheduler did not stop cleanly — ${detailOf(error)}`);
       })
       .then(() => reaper.stop())
       .then(() => api.close())
       .then(() => closeDb(db))
       .then(() => process.exit(0))
       .catch((error: unknown) => {
-        console.error(`ariadne api: shutdown failed — ${String(error)}`);
+        console.error(`ariadne api: shutdown failed — ${detailOf(error)}`);
         process.exit(1);
       });
   });

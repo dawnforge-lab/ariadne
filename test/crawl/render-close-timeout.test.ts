@@ -576,6 +576,8 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
       );
 
       expect(error).toBeInstanceOf(AggregateError);
+      // The members carry the causes; the message only counts them.
+      expect((error as Error).message).toBe("runRenderPass: 2 render workers failed");
       const members = (error as AggregateError).errors;
       expect(members).toHaveLength(2);
       expect(members[0]).toBe(broken);
@@ -584,6 +586,75 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
       const row = await crawlRow(crawlId);
       expect(row.renderLaunchError).toBeNull();
       expect(row.renderRelaunches).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a close timeout on an aborted pass relaunches nothing",
+    async () => {
+      // 29f gate follow-up: an aborted pass (shutdown) is about to close the
+      // browser, so a close that times out then must not relaunch one.
+      const crawlId = await newCrawl(["/static/1"]);
+      const controller = new AbortController();
+      const closes: string[] = [];
+      const summary = await runRenderPass(
+        db,
+        crawlId,
+        passConfig(
+          {
+            hangClose: (what) => {
+              closes.push(what);
+              if (what !== "page") return false;
+              controller.abort();
+              return true;
+            },
+          },
+          { renderConcurrency: 1 },
+        ),
+        { signal: controller.signal },
+      );
+
+      expect(await pageRow(crawlId, "/static/1")).toEqual({ rendered: false, renderError: PAGE_TIMEOUT_TEXT });
+      // The only browser close is the pass's own final one.
+      expect(closes).toEqual(["page", "browser"]);
+      expect(summary.relaunches).toBe(0);
+      expect((await crawlRow(crawlId)).renderRelaunches).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a pass that stops on a worker failure leaves no earlier pass's relaunch count on the crawl",
+    async () => {
+      // 29f gate follow-up: render_relaunches describes the last pass. An
+      // earlier pass's count must not survive a pass that launched and then
+      // stopped before its own counts were written.
+      const crawlId = await newCrawl(["/static/1"]);
+      await db.update(crawls).set({ renderRelaunches: 2 }).where(eq(crawls.id, crawlId));
+      const broken = new Error("injected: Fetch.continueRequest refused (the only worker's failure)");
+      let armed = true;
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({
+          failRelease: () => {
+            if (!armed) return null;
+            armed = false;
+            return broken;
+          },
+        }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBe(broken);
+      expect(await crawlRow(crawlId)).toEqual({
+        renderRelaunches: 0,
+        renderLaunchError: null,
+        renderPassCount: 0,
+      });
     },
     TEST_TIMEOUT_MS,
   );

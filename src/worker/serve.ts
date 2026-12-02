@@ -37,7 +37,7 @@ import { closeDb, createDb } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
 import { assertPoolBudget, parseDbPoolMax } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
-import { describeError } from "../errors.js";
+import { describeError, detailOf } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { parseAllowedDomains } from "../api/config.js";
 import { parseTenantMaxRunning } from "./runner.js";
@@ -174,7 +174,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       .then(() => closeDb(db))
       .then(() => process.exit(0))
       .catch((error: unknown) => {
-        console.error(`ariadne worker: shutdown failed — ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`ariadne worker: shutdown failed — ${detailOf(error)}`);
         process.exit(1);
       });
   });
