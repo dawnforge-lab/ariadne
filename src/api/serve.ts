@@ -113,7 +113,7 @@ try {
 
   bound = await api.listen(config.port, process.env["ARIADNE_API_HOST"] ?? "127.0.0.1");
 } catch (error) {
-  console.error(`ariadne api: cannot start — ${describeError(error)}`);
+  console.error(`ariadne api: cannot start — ${describeError(error, { clipLinks: false })}`);
   if (db !== undefined) await closeDb(db);
   process.exit(1);
 }

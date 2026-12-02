@@ -17,8 +17,21 @@ function printable(value: unknown): string {
   }
 }
 
+/**
+ * The most characters one link of `describeError` keeps (then "…"). drizzle's
+ * first line is `Failed query: <the whole SQL>`, often longer than a job row's
+ * 500-character `error`; unclipped, it would push the pg error at the chain's
+ * tail out of the row.
+ */
+export const DESCRIBE_LINK_MAX_CHARS = 160;
+
 function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]!.trim();
+}
+
+/** `text` cut to `max` characters, the cut marked with "…". */
+function clipTo(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 /** The message of a thrown value, guarded so describing it cannot throw. */
@@ -48,7 +61,7 @@ function linkOf(value: unknown): string {
   return firstLine(printable(value));
 }
 
-function walk(start: unknown, maxDepth: number, seen: Set<unknown>): string {
+function walk(start: unknown, maxDepth: number, maxLinkChars: number, seen: Set<unknown>): string {
   const links: string[] = [];
   let current: unknown = start;
   for (;;) {
@@ -63,14 +76,14 @@ function walk(start: unknown, maxDepth: number, seen: Set<unknown>): string {
       links.push("…");
       break;
     }
-    let link = linkOf(current);
+    let link = clipTo(linkOf(current), maxLinkChars);
     if (current instanceof AggregateError) {
       const remaining = maxDepth - links.length;
       try {
-        const members = Array.from(current.errors, (member) => walk(member, remaining, new Set(seen)));
+        const members = Array.from(current.errors, (member) => walk(member, remaining, maxLinkChars, new Set(seen)));
         link += ` [${members.join("; ")}]`;
       } catch (membersError) {
-        link += ` [members unreadable: ${firstLine(safeMessage(membersError))}]`;
+        link += ` [members unreadable: ${clipTo(firstLine(safeMessage(membersError)), maxLinkChars)}]`;
       }
     }
     links.push(link);
@@ -79,7 +92,7 @@ function walk(start: unknown, maxDepth: number, seen: Set<unknown>): string {
     try {
       next = current.cause;
     } catch (causeError) {
-      links.push(`[cause unreadable: ${firstLine(safeMessage(causeError))}]`);
+      links.push(`[cause unreadable: ${clipTo(firstLine(safeMessage(causeError)), maxLinkChars)}]`);
       break;
     }
     if (next === undefined) break;
@@ -91,11 +104,16 @@ function walk(start: unknown, maxDepth: number, seen: Set<unknown>): string {
 /**
  * One line describing an error: the first line of each message along the
  * `cause` chain (outermost first, joined with " ← "), AggregateError members
- * in brackets. Capped at `maxDepth` links; cycles are cut. Never throws:
- * values that cannot be read or printed appear as bracketed markers.
+ * in brackets. Capped at `maxDepth` links; cycles are cut. Each link is clipped
+ * to `DESCRIBE_LINK_MAX_CHARS` (then "…") so a bounded column keeps the chain's
+ * tail, where the root cause is; `clipLinks: false` keeps every link whole, for
+ * a boot refusal, whose sentence is the operator's fix and lands in no column.
+ * Never throws: values that cannot be read or printed appear as bracketed
+ * markers.
  */
-export function describeError(error: unknown, opts: { maxDepth?: number } = {}): string {
-  return walk(error, opts.maxDepth ?? DEFAULT_MAX_DEPTH, new Set());
+export function describeError(error: unknown, opts: { maxDepth?: number; clipLinks?: boolean } = {}): string {
+  const maxLinkChars = opts.clipLinks === false ? Number.POSITIVE_INFINITY : DESCRIBE_LINK_MAX_CHARS;
+  return walk(error, opts.maxDepth ?? DEFAULT_MAX_DEPTH, maxLinkChars, new Set());
 }
 
 /** How deep an operator's failure log follows `cause` and `errors`. */

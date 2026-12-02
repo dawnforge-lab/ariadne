@@ -118,7 +118,7 @@ let config: WorkerEnv;
 try {
   config = loadWorkerEnv(process.env);
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${describeError(error)}`);
+  console.error(`ariadne worker: cannot start — ${describeError(error, { clipLinks: false })}`);
   process.exit(1);
 }
 
@@ -142,7 +142,7 @@ try {
     scheduler: true,
   });
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${describeError(error)}`);
+  console.error(`ariadne worker: cannot start — ${describeError(error, { clipLinks: false })}`);
   await closeDb(db);
   process.exit(1);
 }

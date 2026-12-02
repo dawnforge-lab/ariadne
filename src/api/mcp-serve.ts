@@ -75,7 +75,7 @@ try {
   });
   await mcp.connect(new StdioServerTransport());
 } catch (error) {
-  console.error(`ariadne mcp: cannot start — ${describeError(error)}`);
+  console.error(`ariadne mcp: cannot start — ${describeError(error, { clipLinks: false })}`);
   if (db !== undefined) await closeDb(db);
   process.exit(1);
 }

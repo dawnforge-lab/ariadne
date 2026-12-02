@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { describeError, detailOf, messageOf } from "../src/errors.js";
+import { DESCRIBE_LINK_MAX_CHARS, describeError, detailOf, messageOf } from "../src/errors.js";
+import { jobError } from "../src/worker/jobs.js";
 
 describe("describeError", () => {
   it("walks a three-deep cause chain, outermost first", () => {
@@ -38,6 +39,25 @@ describe("describeError", () => {
     expect(describeError(odd)).toBe("42");
     const getter = new Error("z"); Object.defineProperty(getter, "cause", { get() { throw new Error("boom"); } });
     expect(describeError(getter)).toBe("z ← [cause unreadable: boom]");
+  });
+  it("clips each link, so a long first link cannot push the root cause out of a job row", () => {
+    // drizzle's first line is `Failed query: <the whole SQL on one line>`.
+    const sqlLine = `Failed query: select ${"x, ".repeat(660)}y from pages`;
+    expect(sqlLine.length).toBeGreaterThan(2000);
+    const e = new Error(`${sqlLine}\nparams: 1,2`, {
+      cause: new Error('duplicate key value violates unique constraint "jobs_pkey"'),
+    });
+    const described = describeError(e);
+    const [first] = described.split(" ← ");
+    expect(first).toBe(`${sqlLine.slice(0, DESCRIBE_LINK_MAX_CHARS)}…`);
+    const stored = jobError(described);
+    expect(stored).toBe(described);
+    expect(stored.endsWith(' ← duplicate key value violates unique constraint "jobs_pkey"')).toBe(true);
+  });
+  it("keeps every link whole with clipLinks: false (a boot refusal's sentence is the fix)", () => {
+    const sentence = `role 'ariadne' cannot VACUUM/ANALYZE: ${"pages (owner postgres), ".repeat(12)}links (owner postgres)`;
+    expect(sentence.length).toBeGreaterThan(DESCRIBE_LINK_MAX_CHARS);
+    expect(describeError(new Error(sentence), { clipLinks: false })).toBe(sentence);
   });
   it("messageOf is the message or String()", () => {
     expect(messageOf(new Error("m"))).toBe("m");
