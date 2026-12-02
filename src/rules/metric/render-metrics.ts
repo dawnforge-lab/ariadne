@@ -142,6 +142,11 @@ interface StoredRenderInputs {
    * `renderPassEvidence` below.
    */
   renderPassCount: number;
+  /**
+   * `crawls.render_relaunches` (Phase 29f G5): how many times the last pass
+   * relaunched its browser after a close timed out.
+   */
+  renderRelaunches: number;
 }
 
 async function readRenderConfig(
@@ -155,6 +160,7 @@ async function readRenderConfig(
       renderUrls: crawls.renderUrlsJsonb,
       renderPassCount: crawls.renderPassCount,
       renderLaunchError: crawls.renderLaunchError,
+      renderRelaunches: crawls.renderRelaunches,
     })
     .from(crawls)
     .where(eq(crawls.id, crawlId))
@@ -205,6 +211,7 @@ async function readRenderConfig(
     renderUrls,
     renderPassCount: row.renderPassCount,
     renderLaunchError: row.renderLaunchError,
+    renderRelaunches: row.renderRelaunches,
   };
 }
 
@@ -250,6 +257,16 @@ async function readRenderConfig(
  *    RECORDED row rather than a skipped URL (hard rule 7), and it is counted
  *    separately from `pagesRendered` because the two are disjoint: a failed
  *    render writes the error and no counts.
+ *  - `relaunches` (Phase 29f G5) — how many times the last render pass that
+ *    launched replaced its browser because a page, context or browser close
+ *    did not finish in time (`crawls.render_relaunches`). Every relaunch
+ *    follows at least one page counted in `renderFailures` with a
+ *    `close timeout:` render error (two workers whose closes hung together
+ *    share one). 0 on a crawl no pass rendered and on one rendered before the
+ *    column existed. When the evidence is `failed` because the browser could
+ *    not be relaunched, it is that pass's own count, the one the launch
+ *    error's sentence names; when the pass could not launch at all, it is the
+ *    earlier pass's, as `render_pass_count` is.
  *
  * See the module header for why `pagesRendered + renderFailures` is not asserted
  * to equal `selectionSelected`.
@@ -330,7 +347,7 @@ async function readRenderConfig(
  * there would be a claim about the past that this rule cannot make.
  */
 async function renderCoverage(db: Db, crawlId: string, self: MetricIdentity): Promise<Metric[]> {
-  const { cfg, renderUrls, renderPassCount, renderLaunchError } = await readRenderConfig(
+  const { cfg, renderUrls, renderPassCount, renderLaunchError, renderRelaunches } = await readRenderConfig(
     db,
     crawlId,
     self.id,
@@ -408,6 +425,7 @@ async function renderCoverage(db: Db, crawlId: string, self: MetricIdentity): Pr
         selectionTruncated: selection?.truncated ?? null,
         pagesRendered,
         renderFailures,
+        relaunches: renderRelaunches,
       },
     }),
   ];
@@ -520,6 +538,7 @@ export const renderMetrics: MetricRule[] = [
       { key: "selectionTruncated", label: "Selection Truncated" },
       { key: "pagesRendered", label: "Pages Rendered" },
       { key: "renderFailures", label: "Render Failures" },
+      { key: "relaunches", label: "Browser Relaunches" },
     ], 9),
     async (db, crawlId, self) => renderCoverage(db, crawlId, self),
   ),

@@ -3063,8 +3063,24 @@ needed". `"failed"` takes precedence over `"ran"`; the closed vocabulary is
 `test/api/mcp.test.ts:1492` "says over the wire whether a render pass ran, not
 just how many pages it left", `test/api/http.test.ts:1775` "serves
 renderPassEvidence none beside the selection a pass would make",
-`test/rules/render-metrics.test.ts:539` "answers none on a crawl nobody
+`test/rules/render-metrics.test.ts:546` "answers none on a crawl nobody
 rendered, and still reports what a pass would choose".
+
+**`render.coverage.relaunches` (Phase 29f G5, additive; ruleset stays 0.29.0).** How
+many times the last render pass relaunched its browser because a page, context or
+browser close did not finish within 10 s (`crawls.render_relaunches`, migration 0062;
+the engine's `RenderPassSummary.relaunches`; not a key of `crawl_render`'s answer or
+of `crawl_status`). Every relaunch follows at least one page whose `renderError` is
+`"close timeout: …"` (§4.6). 0 on a crawl no pass rendered and on one rendered before
+the column. A pass relaunches at most 3 times; a fourth close timeout, a relaunch whose
+close of the old browser also times out, or a relaunch whose launch fails stops the
+pass: `crawl_render` fails, `renderPassEvidence` reads `"failed"`, and
+`renderLaunchError` is `"the render browser stopped responding to close and could not
+be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. Pages rendered
+before it stopped keep their rows; the pages it had not reached stay pending for a
+later pass. A pass whose renders all finished but whose browser will not close at the
+end keeps its rows and counts, and fails. Pinned:
+`test/crawl/render-close-timeout.test.ts`.
 
 ### 4.6 `pages_query` → `{items: PageRow[], nextCursor}`
 
@@ -3101,7 +3117,15 @@ came back as something other than five non-negative integers. The counts are rea
 isolated world of the page since 29d, so a page that overrides `Array.from`,
 `Array.prototype.filter` or the like is measured as it is, rather than failing as
 `navigation error: …`; `RENDER_CAPTURE_VERSION` stays 3, because a page that broke
-nothing measures exactly as before.
+nothing measures exactly as before. **One more from Phase 29f (G5), costing that page and
+never the pass unless it repeats.** `"close timeout: the browser <page|context> did not
+close within <ms> ms"`: the render browser did not finish closing the page, or its
+context, within 10 s (`RENDER_CLOSE_TIMEOUT_MS`). Whatever the page measured is
+discarded and it counts as not rendered; the engine then closes the browser and launches
+a new one, behind the same politeness state (the spacing a host earned is never reset by
+a relaunch), before it renders another page. Two pages whose closes hang together cost
+one relaunch. Relaunches are capped at 3 a pass (`RENDER_MAX_RELAUNCHES`); see
+`render.coverage.relaunches` (§4.5) for the count and what happens past it.
 
 **The last five are the two observations, and they were added to a projection
 this document calls deliberately slim — so the argument, rather than the fact.**
@@ -4099,14 +4123,14 @@ canonicalises under noindex", `test/rules/health-metrics.test.ts:421`
 "partitions every fetched URL over the four columns",
 `test/rules/health-metrics.test.ts:576`
 "buckets the findings the capped run wrote, and no others"; the copy contracts —
-`test/rules/copy.test.ts:1515` "names every column and the population they
-are over", `test/rules/copy.test.ts:1540` "says the counts are the authority, not the
-ratio", `test/rules/copy.test.ts:1557` "grades nothing: no score, no label, no
+`test/rules/copy.test.ts:1519` "names every column and the population they
+are over", `test/rules/copy.test.ts:1544` "says the counts are the authority, not the
+ratio", `test/rules/copy.test.ts:1561` "grades nothing: no score, no label, no
 threshold";
 `test/rules/coverage.test.ts:650` "site.health is filed under the
 engine-coverage check, and CHECK-32 lost no claimant" (the re-file in both
 directions, and CHECK-83 outside the crawl-derived universe);
-`test/fixtures/harness.test.ts:3568` "the health rollup agrees with a
+`test/fixtures/harness.test.ts:3569` "the health rollup agrees with a
 page-by-page recount" — an independent recount in JavaScript over the end-to-end
 fixture crawl.
 

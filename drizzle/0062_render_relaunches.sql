@@ -1,0 +1,1 @@
+ALTER TABLE "crawls" ADD COLUMN "render_relaunches" integer DEFAULT 0 NOT NULL;

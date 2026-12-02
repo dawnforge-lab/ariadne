@@ -107,6 +107,16 @@ export const crawls = pgTable("crawls", {
   // start (`render_launch_error`) does not write it, so an earlier pass's count
   // — and the "a render happened" reading of ≥ 1 — stands.
   renderPassCount: integer("render_pass_count").notNull().default(0),
+  // HOW MANY TIMES THE LAST RENDER PASS RELAUNCHED ITS BROWSER (Phase 29f G5):
+  // a page, context or browser close that did not finish within
+  // `RENDER_CLOSE_TIMEOUT_MS` makes that page a `close timeout:` render error
+  // and the browser is closed and launched again, at most
+  // `RENDER_MAX_RELAUNCHES` times a pass. Set — never incremented — with
+  // `render_pass_count` at the end of a pass that launched, and with
+  // `render_launch_error` when a pass fails because its browser could not be
+  // relaunched, so the count beside that sentence is the failed pass's own.
+  // Served as `render.coverage.relaunches`. 0 for a crawl that predates it.
+  renderRelaunches: integer("render_relaunches").notNull().default(0),
   // The widest per-host spacing the crawl's politeness gate has escalated to,
   // in milliseconds — `HostGate.maxSpacingMs()`, written by the crawl loop when
   // it changes so a poller can watch it move (src/crawl/loop.ts).

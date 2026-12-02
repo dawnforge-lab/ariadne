@@ -1496,6 +1496,10 @@ describe("copy: metric tables", () => {
     expect(text, "selectionSelected").toMatch(/selected/i);
     expect(text, "selectionTruncated").toMatch(/truncated/i);
     expect(text, "pagesRendered and renderFailures").toMatch(/rendered or failed|failures/i);
+    // Phase 29f G5: the relaunch count, by its label, and the stop it can end in.
+    expect(text, "relaunches").toContain("Browser Relaunches");
+    expect(text, "relaunches: why").toMatch(/close timeout/i);
+    expect(text, "a run that had to stop").toMatch(/could not be relaunched/i);
     // And what a reader must do with it before quoting any rendering finding.
     expect(copy("render.coverage").howToFix).toMatch(/before quoting|read this/i);
     expect(copy("render.coverage").howToFix, "the silence is not a clean site").toMatch(

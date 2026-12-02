@@ -1158,6 +1158,11 @@ const KINDS = ["page", "query", "metric"] as const satisfies readonly AnyRule["k
 //        (`structure.deep-page`, `links.high-outlinks`, `links.anchors-generic-only`),
 //        and the runner runs them after the one wait for the chain. Ordering only:
 //        no rule's SQL, finding, metric or copy changes, so the version stays 0.29.0.
+//        Phase 29f G5, no version bump (phase constraint: the version stays 0.29.0):
+//        `render.coverage` gains `relaunches` ("Browser Relaunches", additive) from
+//        `crawls.render_relaunches` (migration 0062), and its copy names it and a run
+//        that had to stop because its browser could not be relaunched. No finding
+//        moves; a stored 0.29.0 `render.coverage` row without the key predates it.
 export const RULESET_VERSION = "0.29.0";
 
 /**

@@ -1,0 +1,497 @@
+/**
+ * A stuck browser cannot hang the render pass (Phase 29f G5).
+ *
+ * Real Chromium against a real `node:http` fixture server and the dev
+ * Postgres, as test/crawl/renderer.test.ts does — no stub browser. What is
+ * injected is only the hang itself (`RenderTestFaults.hangClose`: that close
+ * never settles) and a short close bound (`closeTimeoutMs`), so a close that
+ * would take `RENDER_CLOSE_TIMEOUT_MS` in production takes 200 ms here.
+ *
+ * A CONTEXT close happens in a render only when the page's context is
+ * discarded — a page whose render deadline ran out (`/spin/*`: a script that
+ * never yields, so the document never reaches `domcontentloaded`). A PAGE close
+ * happens on every clean render.
+ *
+ * Every test is bounded (TEST_TIMEOUT_MS): a regression that lets a hung close
+ * hang the pass fails here instead of hanging the suite.
+ */
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+
+import { closeDb, createDb, type Db } from "../../src/db/client.js";
+import { runMigrations } from "../../src/db/migrate.js";
+import { crawls, pages } from "../../src/db/schema.js";
+import { completeUrls, enqueueUrls, frontierCounts } from "../../src/crawl/frontier.js";
+import {
+  PageRenderer,
+  RENDER_CLOSE_TIMEOUT_MS,
+  RENDER_MAX_RELAUNCHES,
+  RenderCloseTimeoutError,
+  RenderRelaunchLimitError,
+  renderedHtmlFilename,
+  type RenderTestFaults,
+} from "../../src/crawl/render/renderer.js";
+import { runRenderPass } from "../../src/crawl/render/run-render.js";
+import { RENDER_PASS_EVIDENCE, renderMetrics } from "../../src/rules/metric/render-metrics.js";
+import { LOCAL_TENANT } from "../../src/tenant.js";
+import { hostKeyOf } from "../../src/crawl/host-key.js";
+
+/** A hung close must fail the test, not hang the suite. */
+const TEST_TIMEOUT_MS = 60_000;
+/** The injected close bound. */
+const CLOSE_MS = 200;
+/** A `/spin` page runs out of this; a `/static` page renders well inside it. */
+const DEADLINE_MS = 3_000;
+const SETTLE_MS = 300;
+const CONTEXT_TIMEOUT_TEXT = `close timeout: the browser context did not close within ${CLOSE_MS} ms`;
+const PAGE_TIMEOUT_TEXT = `close timeout: the browser page did not close within ${CLOSE_MS} ms`;
+
+function databaseUrl(): string {
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL must be set for db tests (no fallback)");
+  return url;
+}
+
+interface Site {
+  base: string;
+  hits: Array<{ path: string; at: number }>;
+  close(): Promise<void>;
+}
+
+async function startSite(): Promise<Site> {
+  const hits: Array<{ path: string; at: number }> = [];
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const path = (req.url ?? "/").split("?")[0] ?? "/";
+    hits.push({ path, at: Date.now() });
+    const html = (body: string): void => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(body);
+    };
+    if (path.startsWith("/static/")) {
+      return html(
+        `<!doctype html><html lang="en"><head><title>Static</title></head>` +
+          `<body><p>page ${path} body text</p></body></html>`,
+      );
+    }
+    if (path.startsWith("/spin/")) {
+      // The parser never gets past this script: no `domcontentloaded`, ever.
+      return html(
+        `<!doctype html><html lang="en"><head><title>Spin</title></head>` +
+          `<body><p>spin</p><script>for (;;) {}</script></body></html>`,
+      );
+    }
+    if (path === "/limited") {
+      return html(
+        `<!doctype html><html lang="en"><head><title>Limited</title>` +
+          `<script src="/limited.js"></script></head><body><p>rate limited asset</p></body></html>`,
+      );
+    }
+    if (path === "/limited.js") {
+      res.writeHead(429, { "content-type": "text/plain", "retry-after": "1" });
+      res.end("slow down");
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/html; charset=utf-8" });
+    res.end("<!doctype html><title>404</title>");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    hits,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((error) => (error === undefined ? resolve() : reject(error)));
+      }),
+  };
+}
+
+it("pins the close bound and the relaunch cap", () => {
+  expect(RENDER_CLOSE_TIMEOUT_MS).toBe(10_000);
+  expect(RENDER_MAX_RELAUNCHES).toBe(3);
+  const error = new RenderCloseTimeoutError("browser", 10_000);
+  expect(error.what).toBe("browser");
+  expect(error.message).toBe("close timeout: the browser browser did not close within 10000 ms");
+  expect(new RenderRelaunchLimitError().message).toBe(
+    "the render browser needed more than 3 relaunches after close timeouts",
+  );
+});
+
+describe("runRenderPass with a browser that stops closing (29f G5)", () => {
+  let db: Db;
+  let site: Site;
+  let htmlRoot: string;
+  const createdCrawls: string[] = [];
+
+  beforeAll(async () => {
+    db = createDb(databaseUrl());
+    await runMigrations(db);
+    site = await startSite();
+    htmlRoot = await mkdtemp(join(tmpdir(), "ariadne-render-close-"));
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const id of createdCrawls) await db.delete(crawls).where(eq(crawls.id, id));
+    await closeDb(db);
+    await site.close();
+    await rm(htmlRoot, { recursive: true, force: true });
+  });
+
+  function passConfig(
+    faults: RenderTestFaults,
+    overrides: Record<string, unknown> = {},
+  ): Parameters<typeof runRenderPass>[2] {
+    return {
+      siteUrl: site.base,
+      userAgent: "AriadneBot/0.1 (render close timeout test)",
+      perHostDelayMs: 0,
+      renderBudgetPct: 100,
+      allowPrivate: true,
+      settleMs: SETTLE_MS,
+      renderHtmlDir: htmlRoot,
+      renderAccessibility: false,
+      renderConcurrency: 2,
+      renderTestFaults: { closeTimeoutMs: CLOSE_MS, pageDeadlineMs: DEADLINE_MS, ...faults },
+      ...overrides,
+    } as Parameters<typeof runRenderPass>[2];
+  }
+
+  /** A crawl whose pages are all selected (no outgoing links, budget 100%). */
+  async function newCrawl(paths: string[]): Promise<string> {
+    const id = `crawl_${randomUUID()}`;
+    await db.insert(crawls).values({
+      tenantId: LOCAL_TENANT,
+      id,
+      siteUrl: site.base,
+      hostKey: hostKeyOf(site.base),
+      config: {},
+      rulesetVersion: "test",
+      status: "finished",
+    });
+    createdCrawls.push(id);
+    await db.insert(pages).values(
+      paths.map((path) => ({
+        id: `page_${randomUUID()}`,
+        crawlId: id,
+        url: `${site.base}${path}`,
+        urlNormalised: `${site.base}${path}`,
+        pageType: "content",
+        fetchClass: "ok" as const,
+        statusCode: 200,
+        isIndexable: true,
+        wordCount: 2,
+        htmlBytes: 1_000,
+        title: "A page",
+        depth: 1,
+        discoveredVia: "link" as const,
+      })),
+    );
+    const urls = paths.map((path) => `${site.base}${path}`);
+    await enqueueUrls(
+      db,
+      id,
+      urls.map((url) => ({ url, depth: 1, discoveredVia: "link" as const })),
+    );
+    await completeUrls(db, id, urls);
+    return id;
+  }
+
+  async function pageRow(crawlId: string, path: string) {
+    const rows = await db
+      .select({ rendered: pages.rendered, renderError: pages.renderError })
+      .from(pages)
+      .where(and(eq(pages.crawlId, crawlId), eq(pages.url, `${site.base}${path}`)));
+    return rows[0]!;
+  }
+
+  async function crawlRow(crawlId: string) {
+    const rows = await db
+      .select({
+        renderRelaunches: crawls.renderRelaunches,
+        renderLaunchError: crawls.renderLaunchError,
+        renderPassCount: crawls.renderPassCount,
+      })
+      .from(crawls)
+      .where(eq(crawls.id, crawlId));
+    return rows[0]!;
+  }
+
+  async function coverage(crawlId: string): Promise<Record<string, unknown>> {
+    const rule = renderMetrics.find((r) => r.id === "render.coverage")!;
+    const rows = await rule.run(db, crawlId);
+    return rows[0]!.value as Record<string, unknown>;
+  }
+
+  it(
+    "a hanging context close yields a close timeout render error, one relaunch, and a finished pass",
+    async () => {
+      const statics = ["/static/1", "/static/2", "/static/3"];
+      const crawlId = await newCrawl([...statics, "/spin/1"]);
+      let contextCloses = 0;
+      const summary = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({
+          hangClose: (what) => what === "context" && ++contextCloses === 1,
+        }),
+      );
+
+      expect(contextCloses).toBeGreaterThanOrEqual(1);
+      expect(summary.relaunches).toBe(1);
+      expect(summary.rendered).toBe(3);
+      expect(summary.failures).toBe(1);
+      expect(summary.unrendered).toBe(0);
+      // A row, not a skipped URL (rule 7).
+      expect(await pageRow(crawlId, "/spin/1")).toEqual({
+        rendered: false,
+        renderError: CONTEXT_TIMEOUT_TEXT,
+      });
+      for (const path of statics) {
+        expect(await pageRow(crawlId, path), path).toEqual({ rendered: true, renderError: null });
+      }
+      expect(await crawlRow(crawlId)).toEqual({
+        renderRelaunches: 1,
+        renderLaunchError: null,
+        renderPassCount: 3,
+      });
+      const value = await coverage(crawlId);
+      expect(value.relaunches).toBe(1);
+      expect(value.renderPassEvidence).toBe(RENDER_PASS_EVIDENCE.ran);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a fourth hang fails the pass loudly",
+    async () => {
+      const spins = ["/spin/1", "/spin/2", "/spin/3", "/spin/4"];
+      const crawlId = await newCrawl(spins);
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({ hangClose: (what) => what === "context" }, { renderConcurrency: 1 }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(RenderRelaunchLimitError);
+      // Every hang was recorded as its page's row before the next relaunch.
+      for (const path of spins) {
+        expect(await pageRow(crawlId, path), path).toEqual({
+          rendered: false,
+          renderError: CONTEXT_TIMEOUT_TEXT,
+        });
+      }
+      const row = await crawlRow(crawlId);
+      expect(row.renderLaunchError).toBe(
+        "the render browser stopped responding to close and could not be relaunched (3 relaunches)",
+      );
+      expect(row.renderLaunchError).toMatch(/could not be relaunched \(3 relaunches\)/);
+      expect(row.renderRelaunches).toBe(3);
+      const value = await coverage(crawlId);
+      expect(value.renderPassEvidence).toBe(RENDER_PASS_EVIDENCE.failed);
+      expect(value.renderLaunchError).toBe(row.renderLaunchError);
+      expect(value.relaunches).toBe(3);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "two workers hanging at once share one relaunch",
+    async () => {
+      // Review Focus 3. Both renders are held after their traffic is shut until
+      // the other one is there too, so both contexts' closes start together and
+      // both hang before either render can come back and ask for a relaunch.
+      const crawlId = await newCrawl(["/spin/1", "/spin/2"]);
+      let held = 0;
+      let openBarrier!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        openBarrier = resolve;
+      });
+      let contextCloses = 0;
+      /** Every close the renderer started, in order: a relaunch is a "browser" close. */
+      const closes: string[] = [];
+      const summary = await runRenderPass(
+        db,
+        crawlId,
+        passConfig(
+          {
+            holdAfterShut: async () => {
+              held += 1;
+              if (held === 2) openBarrier();
+              if (held <= 2) await barrier;
+            },
+            hangClose: (what) => {
+              closes.push(what);
+              return what === "context" && ++contextCloses <= 2;
+            },
+          },
+          { renderConcurrency: 2 },
+        ),
+      );
+
+      // Both contexts hung before the one relaunch closed the old browser; the
+      // last "browser" is the pass's own final close.
+      expect(closes).toEqual(["context", "context", "browser", "browser"]);
+      expect(summary.relaunches).toBe(1);
+      expect(summary.failures).toBe(2);
+      for (const path of ["/spin/1", "/spin/2"]) {
+        expect(await pageRow(crawlId, path), path).toEqual({
+          rendered: false,
+          renderError: CONTEXT_TIMEOUT_TEXT,
+        });
+      }
+      expect((await crawlRow(crawlId)).renderRelaunches).toBe(1);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a relaunch whose close of the old browser times out fails the pass loudly",
+    async () => {
+      // Owner ruling: the old browser is not left running beside a new one.
+      const crawlId = await newCrawl(["/spin/1", "/static/1"]);
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig(
+          { hangClose: (what) => what === "context" || what === "browser" },
+          { renderConcurrency: 1 },
+        ),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(RenderCloseTimeoutError);
+      expect((error as RenderCloseTimeoutError).what).toBe("browser");
+      expect(await pageRow(crawlId, "/spin/1")).toEqual({
+        rendered: false,
+        renderError: CONTEXT_TIMEOUT_TEXT,
+      });
+      // Never rendered: still pending for a later pass.
+      expect(await pageRow(crawlId, "/static/1")).toEqual({ rendered: false, renderError: null });
+      expect((await frontierCounts(db, crawlId)).renderPending).toBe(1);
+      const row = await crawlRow(crawlId);
+      expect(row.renderLaunchError).toBe(
+        "the render browser stopped responding to close and could not be relaunched (0 relaunches)",
+      );
+      expect(row.renderRelaunches).toBe(0);
+      expect((await coverage(crawlId)).renderPassEvidence).toBe(RENDER_PASS_EVIDENCE.failed);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a final close that times out throws after the pass's rows and counts are written",
+    async () => {
+      const crawlId = await newCrawl(["/static/1"]);
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig({ hangClose: (what) => what === "browser" }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(RenderCloseTimeoutError);
+      expect((error as Error).message).toBe(
+        `close timeout: the browser browser did not close within ${CLOSE_MS} ms`,
+      );
+      expect(await pageRow(crawlId, "/static/1")).toEqual({ rendered: true, renderError: null });
+      expect(await crawlRow(crawlId)).toEqual({
+        renderRelaunches: 0,
+        renderLaunchError: null,
+        renderPassCount: 1,
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+describe("PageRenderer.relaunch keeps politeness (rule 9)", () => {
+  let site: Site;
+  let htmlDir: string;
+
+  beforeAll(async () => {
+    site = await startSite();
+    htmlDir = await mkdtemp(join(tmpdir(), "ariadne-render-relaunch-"));
+  }, 120_000);
+
+  afterAll(async () => {
+    await site.close();
+    await rm(htmlDir, { recursive: true, force: true });
+  });
+
+  it(
+    "the host gate's spacing survives a relaunch",
+    async () => {
+      // Base 2000 ms; the 429 on `/limited.js` escalates the host to 4000 ms.
+      // The relaunch takes well under 4 s, so a gate reset by it would let the
+      // next document out early.
+      const baseMs = 2_000;
+      const escalatedMs = 4_000;
+      const releases: Array<{ url: string; at: number }> = [];
+      let hangNextPage = false;
+      const renderer = await PageRenderer.launch({
+        origin: site.base,
+        htmlDir,
+        imageDimensions: null,
+        accessibility: false,
+        userAgent: "AriadneBot/0.1 (render relaunch test)",
+        perHostDelayMs: baseMs,
+        settleMs: SETTLE_MS,
+        allowPrivate: true,
+        testFaults: {
+          closeTimeoutMs: CLOSE_MS,
+          onRelease: (url, at) => releases.push({ url, at }),
+          hangClose: (what) => {
+            if (what !== "page" || !hangNextPage) return false;
+            hangNextPage = false;
+            return true;
+          },
+        },
+      });
+      try {
+        const limited = await renderer.render(`${site.base}/limited`);
+        expect(limited.rendered).toBe(true);
+        expect(renderer.effectiveDelayMs()).toBe(escalatedMs);
+
+        hangNextPage = true;
+        const hung = await renderer.render(`${site.base}/static/a`);
+        expect(hung.rendered).toBe(false);
+        expect(hung.error).toBe(PAGE_TIMEOUT_TEXT);
+        // A failed render has no document: the one it saved before the close went.
+        expect(await readdir(htmlDir)).not.toContain(renderedHtmlFilename(`${site.base}/static/a`));
+        const before = renderer.throttleSnapshot();
+        const lastRelease = releases.at(-1)!;
+        expect(lastRelease.url).toBe(`${site.base}/static/a`);
+
+        await renderer.relaunch();
+
+        expect(renderer.relaunches).toBe(1);
+        expect(renderer.throttleSnapshot()).toEqual(before);
+        expect(renderer.effectiveDelayMs()).toBe(escalatedMs);
+
+        const after = await renderer.render(`${site.base}/static/b`);
+        expect(after.rendered).toBe(true);
+        expect(after.error).toBeNull();
+        const next = releases.find((r) => r.url === `${site.base}/static/b`)!;
+        // The gate's own clock, as the pacing suite measures it.
+        expect(next.at - lastRelease.at).toBeGreaterThanOrEqual(escalatedMs - 5);
+      } finally {
+        await renderer.close();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
