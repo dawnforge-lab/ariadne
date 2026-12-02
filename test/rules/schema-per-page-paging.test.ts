@@ -16,6 +16,7 @@ import { perPageFindingsForTest, perPageSpecsForTest } from "../../src/rules/que
 import { MAX_BLOCK_ID_CHARS } from "../../src/rules/schema-org/validate.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { mkDiscovery } from "./mk-discovery.js";
+import type { PageRecord } from "../../src/rules/registry/types.js";
 import { mkPage } from "./mk-page.js";
 
 function databaseUrl(): string {
@@ -43,13 +44,36 @@ describe("perPageFindings pages through its selection within a read budget (29f 
   const ATLIMIT = `${SITE}/${"l".repeat(1500)}`;
   const BIG = `${SITE}/big`;
   const spec = perPageSpecsForTest;
+  const others: string[] = [];
 
-  async function addPage(url: string, blocks: Record<string, unknown>[]): Promise<void> {
+  async function addPage(
+    url: string,
+    blocks: Record<string, unknown>[],
+    forCrawl = crawlId,
+    page: Partial<PageRecord> = {},
+  ): Promise<string> {
     const id = `page_${randomUUID()}`;
-    await db.insert(pages).values(mkPage({ id, crawlId, url, urlNormalised: url, extractionVersion: 4 }));
+    await db.insert(pages).values(mkPage({ id, crawlId: forCrawl, url, urlNormalised: url, extractionVersion: 4, ...page }));
     await db.insert(structuredData).values(
-      blocks.map((raw) => ({ crawlId, pageId: id, schemaType: "ItemList", format: "jsonld" as const, raw })),
+      blocks.map((raw) => ({ crawlId: forCrawl, pageId: id, schemaType: "ItemList", format: "jsonld" as const, raw })),
     );
+    return id;
+  }
+
+  async function newCrawl(): Promise<string> {
+    const id = `crawl_sd_paging_${randomUUID()}`;
+    await db.insert(crawls).values({
+      tenantId: LOCAL_TENANT,
+      id,
+      siteUrl: `${SITE}/`,
+      hostKey: hostKeyOf(`${SITE}/`),
+      config: { siteUrl: `${SITE}/`, maxPages: 100, userAgent: "AriadneBot-test" },
+      discovery: mkDiscovery(),
+      rulesetVersion: "test",
+      status: "finished",
+    });
+    others.push(id);
+    return id;
   }
 
   beforeAll(async () => {
@@ -71,11 +95,15 @@ describe("perPageFindings pages through its selection within a read budget (29f 
     await addPage(ATLIMIT, [itemList(7000, "h")]);
     // Blocks that together exceed 64 KiB of verdict.
     await addPage(BIG, [itemList(1500, "x"), itemList(1500, "y")]);
+    // Two pages the selection leaves out: a clean block, and a problem on a page that is not judged.
+    await addPage(`${SITE}/clean`, [{ "@context": "https://schema.org", "@type": "Organization", name: "Estuary" }]);
+    await addPage(`${SITE}/gone`, [itemList(2, "g")], crawlId, { statusCode: 404 });
     await deriveSchemaValidation(db, crawlId);
   }, 120_000);
 
   afterAll(async () => {
     await db.delete(crawls).where(eq(crawls.id, crawlId));
+    for (const id of others) await db.delete(crawls).where(eq(crawls.id, id));
     await closeDb(db);
   });
 
@@ -88,6 +116,11 @@ describe("perPageFindings pages through its selection within a read budget (29f 
              max(octet_length(validation_jsonb::text)) as page_chars
       from structured_data where crawl_id = ${crawlId}`);
     expect(rows.rows[0]!.ids).toBeGreaterThan(MAX_BLOCK_ID_CHARS / 2);
+    const limited = await db.execute<{ truncated: string }>(sql`
+      select sd.validation_jsonb ->> 'idsTruncated' as truncated
+      from structured_data sd join pages p on p.id = sd.page_id and p.crawl_id = sd.crawl_id
+      where sd.crawl_id = ${crawlId} and p.url = ${ATLIMIT}`);
+    expect(limited.rows.map((r) => r.truncated)).toEqual(["true"]);
     expect(rows.rows[0]!.page_chars).toBeGreaterThan(SMALL_BUDGET);
   });
 
@@ -126,8 +159,10 @@ describe("perPageFindings pages through its selection within a read budget (29f 
   it("the listing cap and its truncation note are unchanged", async () => {
     const direct = await db.execute<{ n: number }>(sql`
       select count(distinct page_id)::int as n from structured_data where crawl_id = ${crawlId}`);
-    const total = direct.rows[0]!.n;
-    expect(total).toBe(PLAIN_PAGES + 2);
+    // Two pages hold blocks and are not selected (clean; not judged), so the
+    // total is the selection's, not the table's: it fails if the count drops its filters.
+    expect(direct.rows[0]!.n).toBe(PLAIN_PAGES + 4);
+    const total = PLAIN_PAGES + 2;
     for (const name of rules) {
       const all = await perPageFindingsForTest(db, crawlId, caps, spec[name], SCHEMA_VALIDATION_READ_CHARS);
       for (const budget of [SCHEMA_VALIDATION_READ_CHARS, SMALL_BUDGET, 1]) {
@@ -137,6 +172,73 @@ describe("perPageFindings pages through its selection within a read budget (29f 
         expect(capped[4]!.evidence["truncated"]).toEqual({ reported: 5, total });
         expect(capped.slice(0, 4).every((f) => f.evidence["truncated"] === undefined)).toBe(true);
       }
+    }
+  });
+});
+
+describe("perPageFindings validates its budget and builds findings per batch (29f G6 review)", () => {
+  let db: Db;
+  const created: string[] = [];
+  const url = (i: number): string => `${SITE}/q${String(i).padStart(2, "0")}`;
+
+  beforeAll(async () => {
+    db = createDb(databaseUrl());
+    await runMigrations(db);
+  });
+
+  afterAll(async () => {
+    for (const id of created) await db.delete(crawls).where(eq(crawls.id, id));
+    await closeDb(db);
+  });
+
+  async function crawlOf(pageCount: number, undrivedAt: number): Promise<string> {
+    const id = `crawl_sd_paging_${randomUUID()}`;
+    created.push(id);
+    await db.insert(crawls).values({
+      tenantId: LOCAL_TENANT,
+      id,
+      siteUrl: `${SITE}/`,
+      hostKey: hostKeyOf(`${SITE}/`),
+      config: { siteUrl: `${SITE}/`, maxPages: 100, userAgent: "AriadneBot-test" },
+      discovery: mkDiscovery(),
+      rulesetVersion: "test",
+      status: "finished",
+    });
+    for (let i = 0; i < pageCount; i++) {
+      const pageId = `page_${randomUUID()}`;
+      await db.insert(pages).values(mkPage({ id: pageId, crawlId: id, url: url(i), urlNormalised: url(i), extractionVersion: 4 }));
+      await db.insert(structuredData).values({
+        crawlId: id, pageId, schemaType: "ItemList", format: "jsonld", raw: itemList(2, "a"),
+      });
+    }
+    await deriveSchemaValidation(db, id);
+    // One block loses its verdict: the reader must throw on its page.
+    await db.execute(sql`
+      update structured_data set validation_jsonb = null
+      where crawl_id = ${id} and page_id = (select id from pages where crawl_id = ${id} and url = ${url(undrivedAt)})`);
+    return id;
+  }
+
+  it.each([0, -1, 1.5, Number.NaN])("a read budget of %s is refused, not read as no pages", async (budget) => {
+    const id = await crawlOf(1, 0);
+    await expect(
+      perPageFindingsForTest(db, id, { listing: null }, perPageSpecsForTest.unknownProperty, budget),
+    ).rejects.toThrow(/read budget must be a whole number of at least 1/);
+  });
+
+  it("a finding is built from each batch before the next is read: a bad page ends the read early", async () => {
+    const id = await crawlOf(10, 1);
+    const executeSpy = vi.spyOn(db, "execute");
+    try {
+      await expect(
+        perPageFindingsForTest(db, id, { listing: null }, perPageSpecsForTest.unknownProperty, 1),
+      ).rejects.toThrow(/has no validation/);
+      // assertCrawl, the count, then one page a select: the throw on the second
+      // page comes before the other eight are read. Holding every batch first
+      // would have issued all ten selects.
+      expect(executeSpy.mock.calls.length).toBeLessThan(8);
+    } finally {
+      executeSpy.mockRestore();
     }
   });
 });

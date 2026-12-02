@@ -32,7 +32,8 @@
  * `unresolved`) are the large part of a verdict — up to `MAX_BLOCK_ID_CHARS` a
  * block — so only the rule that reads them selects them (`readsIds`). The pages
  * are read in keyset batches under `SCHEMA_VALIDATION_READ_CHARS` (29f), so one
- * select never holds more than that budget plus one page.
+ * select never holds more than that budget plus one page, and a finding is built
+ * from each batch before the next is read.
  *
  * **A block with no verdict is an error, not a clean block.** A null
  * `validation_jsonb` on a judged page means the derivation did not run. Reading
@@ -292,6 +293,13 @@ function pageContext(blocks: readonly BlockView[]): PageContext {
   };
 }
 
+type PageRow = {
+  page_id: string;
+  url: string;
+  blocks: BlockRow[];
+  has_parse_errors: boolean;
+};
+
 async function perPageFindings(
   db: Db,
   crawlId: string,
@@ -299,7 +307,10 @@ async function perPageFindings(
   spec: PerPageSpec,
   readChars: number = SCHEMA_VALIDATION_READ_CHARS,
 ): Promise<Finding[]> {
-    const ruleId = spec.identity.id;
+  if (!Number.isInteger(readChars) || readChars < 1) {
+    throw new Error(`${spec.identity.id}: the read budget must be a whole number of at least 1, got ${String(readChars)}`);
+  }
+  const ruleId = spec.identity.id;
   await assertCrawl(db, crawlId, ruleId);
   if (spec.needsV4 === true && !(await v4Gate(db, crawlId)).recorded) return [];
 
@@ -313,10 +324,10 @@ async function perPageFindings(
       ? sql`sd.validation_jsonb`
       : sql`(sd.validation_jsonb - 'definedIds' - 'unresolved')`;
   // The pages the rule selects, grouped and filtered by `hasProblems`.
-  const selected = (crawlId_: string): SQL => sql`
+  const selected = (): SQL => sql`
     from pages p
-    join structured_data sd on sd.crawl_id = ${crawlId_} and sd.page_id = p.id
-    where p.crawl_id = ${crawlId_}
+    join structured_data sd on sd.crawl_id = ${crawlId} and sd.page_id = p.id
+    where p.crawl_id = ${crawlId}
       and ${JUDGED("p")}`;
   const having = sql`
     having bool_or(
@@ -330,7 +341,7 @@ async function perPageFindings(
   const counted = await db.execute<{ total: number }>(sql`
     select count(*)::int as total from (
       select p.id
-      ${selected(crawlId)}
+      ${selected()}
       group by p.id
       ${having}
     ) m`);
@@ -341,55 +352,12 @@ async function perPageFindings(
   // blocks as the driver receives them, plus its URL) stays under `readChars`:
   // the first page always, since its running total less its own size is 0 (the
   // derive's form, deriveSchemaValidation). The inner limit bounds the server's
-  // work to one batch. Reading stops once the listing cap is reached.
-  const rows: {
-    page_id: string;
-    url: string;
-    blocks: BlockRow[];
-    has_parse_errors: boolean;
-  }[] = [];
-  let after: SQL = sql``;
-  while (caps.listing === null || rows.length < caps.listing) {
-    const want = caps.listing === null ? PER_PAGE_BATCH : Math.min(PER_PAGE_BATCH, caps.listing - rows.length);
-    const batch = await db.execute<{
-      page_id: string;
-      url: string;
-      blocks: BlockRow[];
-      has_parse_errors: boolean;
-    }>(sql`
-      select w.page_id, w.url, w.blocks, w.has_parse_errors
-      from (
-        select b.*, sum(b.size) over (order by b.url, b.page_id) as running
-        from (
-          select g.*, octet_length(g.blocks::text) + octet_length(g.url) as size
-          from (
-            select p.id as page_id, p.url,
-                   jsonb_agg(
-                     jsonb_build_object(
-                       'id', sd.id, 'format', sd.format, 'validation', ${verdict},
-                       'stale', sd.validation_jsonb is not null and ${staleBlob(sql`sd.validation_jsonb`)})
-                     order by sd.id
-                   ) as blocks,
-                   (p.structured_data_parse_errors > 0
-                     or coalesce(p.structured_data_microdata_errors, 0) > 0) as has_parse_errors
-            ${selected(crawlId)}
-              ${after}
-            group by p.id, p.url, p.structured_data_parse_errors, p.structured_data_microdata_errors
-            ${having}
-            order by p.url, p.id
-            limit ${want}
-          ) g
-        ) b
-      ) w
-      where w.running - w.size < ${readChars}
-      order by w.url, w.page_id`);
-    if (batch.rows.length === 0) break;
-    rows.push(...batch.rows);
-    const last = batch.rows[batch.rows.length - 1]!;
-    after = sql`and (p.url, p.id) > (${last.url}, ${last.page_id})`;
-  }
-  const findings: Finding[] = [];
-  for (const row of rows) {
+  // work to one batch. Reading stops once the listing cap is reached. A finding
+  // is built per batch and the batch dropped, so peak heap is one batch of raw
+  // rows (at most `readChars` plus one page) plus the findings kept (the
+  // output itself: at most `caps.listing`, each carrying at most
+  // `MAX_PROBLEMS_IN_EVIDENCE` problems; when uncapped, one per selected page).
+  const findingFor = (row: PageRow): Finding => {
     const parsed: { format: string; validation: BlockView }[] = [];
     for (const block of row.blocks) {
       if (block.validation === null || block.validation === undefined) {
@@ -427,8 +395,7 @@ async function perPageFindings(
         `${ruleId}: ${row.url} was selected but no block lists a problem — the SQL pre-filter and the reader disagree`,
       );
     }
-    findings.push(
-      queryFinding(spec.identity, {
+    return queryFinding(spec.identity, {
         pageId: row.page_id,
         pageUrl: row.url,
         evidence: {
@@ -444,9 +411,48 @@ async function perPageFindings(
             : { ...summary, problemCount: summary.unresolvedCount }),
         },
         dedupeKey: row.url,
-      }),
-    );
+      });
+  };
+
+  const findings: Finding[] = [];
+  let after: SQL = sql``;
+  while (caps.listing === null || findings.length < caps.listing) {
+    const want = caps.listing === null ? PER_PAGE_BATCH : Math.min(PER_PAGE_BATCH, caps.listing - findings.length);
+    const batch = await db.execute<PageRow>(sql`
+      select w.page_id, w.url, w.blocks, w.has_parse_errors
+      from (
+        select b.*, sum(b.size) over (order by b.url, b.page_id) as running
+        from (
+          select g.*, octet_length(g.blocks::text) + octet_length(g.url) as size
+          from (
+            select p.id as page_id, p.url,
+                   jsonb_agg(
+                     jsonb_build_object(
+                       'id', sd.id, 'format', sd.format, 'validation', ${verdict},
+                       'stale', sd.validation_jsonb is not null and ${staleBlob(sql`sd.validation_jsonb`)})
+                     order by sd.id
+                   ) as blocks,
+                   (p.structured_data_parse_errors > 0
+                     or coalesce(p.structured_data_microdata_errors, 0) > 0) as has_parse_errors
+            ${selected()}
+              ${after}
+            group by p.id, p.url, p.structured_data_parse_errors, p.structured_data_microdata_errors
+            ${having}
+            order by p.url, p.id
+            limit ${want}
+          ) g
+        ) b
+      ) w
+      where w.running - w.size < ${readChars}
+      order by w.url, w.page_id`);
+    if (batch.rows.length === 0) break;
+    // Findings are built per batch and the batch is dropped, so what is held is
+    // one batch of raw rows plus the findings (each bounded by the evidence caps).
+    for (const row of batch.rows) findings.push(findingFor(row));
+    const last = batch.rows[batch.rows.length - 1]!;
+    after = sql`and (p.url, p.id) > (${last.url}, ${last.page_id})`;
   }
+
   return noteTruncation(findings, total);
 }
 
