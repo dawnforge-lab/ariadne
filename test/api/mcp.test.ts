@@ -2937,6 +2937,31 @@ describe("failure containment", () => {
       await rig.mcp.close();
     }
   });
+
+  // The MCP-transport counterpart of http.test.ts's "prints the cause chain in
+  // the 500 log": a stack alone drops `[cause]`, and drizzle hides the pg
+  // error there.
+  it("prints the cause chain in the internal-error log, and keeps it out of the tool result", async () => {
+    const rig = await riggedServer({
+      select: () => {
+        throw new Error("outer", { cause: new Error("root") });
+      },
+    });
+    try {
+      const answer = await callWith(rig.client, "crawl_status", { crawlId: "crawl_anything" });
+      expect(answer.isError).toBe(true);
+      expect(Object.keys(answer.body).sort()).toEqual(["correlationId", "error"]);
+      expect(answer.body["error"]).toBe("internal error");
+      expect(answer.text).not.toContain("root");
+      const correlationId = String(answer.body["correlationId"]);
+      const logged = rig.log.find((line) => line.includes(correlationId));
+      expect(logged, "no log line carried the correlation id").toBeDefined();
+      expect(logged).toContain("[cause]: Error: root");
+    } finally {
+      await rig.client.close();
+      await rig.mcp.close();
+    }
+  });
 });
 
 describe("the stdio entrypoint", () => {

@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 
 import type { Db } from "../db/client.js";
+import { detailOf } from "../errors.js";
 
 export type Healthz = { status: 200; body: { status: "ok" } };
 export type Readyz =
@@ -48,17 +49,6 @@ export function journalMigrationCount(): number {
   return journalEntries;
 }
 
-/** The error and its `cause` chain (drizzle wraps the driver's error in one), for the operator's log. */
-function describeError(error: unknown): string {
-  const parts: string[] = [];
-  let current: unknown = error;
-  for (let depth = 0; current !== undefined && depth < 5; depth++) {
-    parts.push(current instanceof Error ? (current.stack ?? current.message) : String(current));
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return parts.join("\n  caused by: ");
-}
-
 /** The applied count last logged as "ahead", so a probe loop logs the transition once. */
 let aheadLogged: number | null = null;
 
@@ -68,7 +58,8 @@ export async function readyz(db: Pick<Db, "execute">, log: (line: string) => voi
     const result = await db.execute<{ n: number }>(sql`select count(*)::int as n from drizzle.__drizzle_migrations`);
     applied = result.rows[0]?.n ?? 0;
   } catch (error) {
-    log(`ops: /readyz database check failed — ${describeError(error)}`);
+    // The whole error with its `cause` chain (drizzle wraps the driver's error in one), for the operator.
+    log(`ops: /readyz database check failed — ${detailOf(error)}`);
     return { status: 503, body: { status: "not_ready", reason: "database unreachable" } };
   }
   const expected = journalMigrationCount();

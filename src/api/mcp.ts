@@ -92,6 +92,7 @@ import {
   type ServiceErrorCode,
 } from "./service.js";
 import { refusalBody } from "./errors.js";
+import { detailOf } from "../errors.js";
 
 /** The metric scopes, as a tool description says them. */
 const METRIC_SCOPES_HINT = METRIC_SCOPES.join(" | ");
@@ -259,7 +260,7 @@ export function createMcpServer({ db, config }: CreateMcpServerOpts): AriadneMcp
         return jsonError(refusalBody(error));
       }
       const correlationId = randomUUID();
-      log(`mcp: internal error ${correlationId} ${tool} — ${stackOf(error)}`);
+      log(`mcp: internal error ${correlationId} ${tool} — ${detailOf(error)}`);
       return jsonError({ error: "internal error", correlationId });
     }
   };
@@ -2665,10 +2666,4 @@ function jsonError(body: {
   correlationId?: string;
 }): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(body) }], isError: true };
-}
-
-/** The log's view of a thrown value: message and stack, never a caller's. */
-function stackOf(error: unknown): string {
-  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
-  return String(error);
 }

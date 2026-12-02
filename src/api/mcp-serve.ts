@@ -27,8 +27,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
 import { parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
-import { registerPoolMetrics } from "../ops/metrics.js";
-import { describeError } from "../errors.js";
+import { describeError, detailOf } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { assertHeapCap } from "../runtime/heap-cap.js";
 import { loadMcpConfig } from "./config.js";
@@ -55,7 +54,7 @@ try {
   const maxApiRuns = parseApiMaxRuns(process.env["ARIADNE_API_MAX_RUNS"]);
   const maxApiRunsPerTenant = parseTenantMaxApiRuns(process.env["ARIADNE_TENANT_MAX_API_RUNS"]);
   db = createDb(config.databaseUrl, { poolMax });
-  registerPoolMetrics(db, "all");
+  // No pool gauges here: stdio MCP serves no /metrics, so nothing would read them.
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
   // to start under such a role rather than run on stale statistics (29f G1).
   await assertCanMaintain(db);
@@ -120,7 +119,7 @@ function shutdown(why: string): void {
     .then(() => closeDb(openDb))
     .then(() => process.exit(0))
     .catch((error: unknown) => {
-      console.error(`ariadne mcp: shutdown failed — ${String(error)}`);
+      console.error(`ariadne mcp: shutdown failed — ${detailOf(error)}`);
       process.exit(1);
     });
 }
