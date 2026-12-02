@@ -7,6 +7,29 @@ under the ruleset version the engine reports — `rules_catalog`'s
 `docs/talos-integration.md` says *why* the seam exists and what obligations bind
 it; this document says *what the seam is*.
 
+**What Phase 29f changes here so far: synchronous passes are capped, and a busy server
+says when to ask again.** No tool or route is added (38 / 38) and the ruleset is
+unchanged. `crawl_rules` and `crawl_render` gain two refusals, both additive codes:
+
+- **`SERVER_BUSY` (503).** The API process that took the call already runs
+  `ARIADNE_API_MAX_RUNS` (default 3) judgement or render passes. Sentence:
+  `this server is already running <n> judgement or render passes, its limit
+  (ARIADNE_API_MAX_RUNS); nothing was started — ask again in 30 seconds`.
+- **`TENANT_BUSY` (429).** The calling tenant already has `ARIADNE_TENANT_MAX_API_RUNS`
+  (default 1) passes running across every API process (a crashed process's pass does
+  not count). Sentence: `this tenant already has <n> judgement or render pass(es)
+  running (crawl <crawlId>: <kind>), its limit (ARIADNE_TENANT_MAX_API_RUNS); nothing
+  was started — ask again when it ends`. The crawl named is always the caller's own.
+- **Both carry when to ask again**: HTTP sends `Retry-After: 30` and both transports add
+  `retryAfterSeconds: 30` beside `{error, code}`. Nothing is written on either refusal
+  (no job row). The order is unchanged otherwise: ownership (404), then the server slot
+  (`SERVER_BUSY`), then the crawl's own busy check (`CONFLICT`) and, for a render, the
+  host (`HOST_BUSY`), then the tenant (`TENANT_BUSY`).
+- **Environment:** `ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` on `api:serve`
+  and stdio `mcp:serve`; a bad value is a boot error (`docs/deploy.md`).
+- **Pinned** by `test/api/run-caps.test.ts`, `test/api/run-slots.test.ts` and
+  `test/db/pool-budget.test.ts`.
+
 **What Phases 29c and 29e have changed here so far: the link graph is summarised per page, and
 two crawls can be diffed field by field.** Three tools and three routes are added
 (35 → 38 / 38), and existing answers gain fields:
@@ -1593,6 +1616,8 @@ Two properties make the double-transport claim below cheap to trust:
 | The row's own state forbids it (still running, retired rule id, unreadable stored evidence; since Phase 27a also: a rule the crawl's judgement disables, asked for by `issue_urls` / `issue_inlinks`; a stored judgement that overrides a retired rule; `crawl_config_set` while the crawl's rules run; `issues_overview` on an unjudged crawl) | 409 `{error}` | tool error `{error}` |
 | The crawl needs credentials this server does not hold (Phase 27c: after a restart; `crawl_resume`, `crawl_render`, a credential patch to `crawl_config_set`) | 409 `{error, code: "CREDENTIALS_REQUIRED"}` | tool error, same body |
 | `crawl_render` while another crawl or render pass fetches the same site — the same host and port, whoever's crawl it is (Phase 28b; the sentence names the caller's crawl and that host only) | 409 `{error, code: "HOST_BUSY"}` | tool error, same body |
+| `crawl_rules` / `crawl_render` while this server already runs `ARIADNE_API_MAX_RUNS` such passes (Phase 29f) | 503 `{error, code: "SERVER_BUSY", retryAfterSeconds: 30}` + `Retry-After: 30` | tool error, same body |
+| `crawl_rules` / `crawl_render` while the calling tenant already has `ARIADNE_TENANT_MAX_API_RUNS` such passes running on any server (Phase 29f; the sentence names the tenant's own crawl only) | 429 `{error, code: "TENANT_BUSY", retryAfterSeconds: 30}` + `Retry-After: 30` | tool error, same body |
 | A body over the route's cap (64 KiB; 1 MiB on `POST /crawls`, `POST /config/validate`, `POST /crawls/:id/resume`, `POST /crawls/:id/render`, `PATCH /crawls/:id/config`) | 413 `{error}` (no `code`: the transport's own refusal) | n/a (stdio) |
 | A defect of ours | 500 `{error: "internal error", correlationId}` | `{error: "internal error", correlationId}` |
 
@@ -1600,7 +1625,10 @@ Two properties make the double-transport claim below cheap to trust:
 transport's tenant check (HTTP only; stdio fails at boot instead). **Phase 28b adds
 `HOST_BUSY` (409)**: one site is fetched by one crawl or render pass at a time across
 every tenant (hard rule 9), so a synchronous `crawl_render` refuses rather than wait;
-a crawl start waits in the queue instead.
+a crawl start waits in the queue instead. **Phase 29f adds `SERVER_BUSY` (503) and
+`TENANT_BUSY` (429)**, the only codes whose body carries `retryAfterSeconds` (and whose
+HTTP answer carries `Retry-After`): ask again after that many seconds, or — for
+`TENANT_BUSY` — when the named pass of your own ends.
 
 **`code` (Phase 27c, additive).** Every refusal the service raises carries `code` beside
 the sentence: `VALIDATION` (400), `FORBIDDEN` (403), `NOT_FOUND` (404), `CONFLICT` (409)

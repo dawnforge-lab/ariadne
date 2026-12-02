@@ -173,6 +173,23 @@ export interface ServiceConfig {
    */
   crawlRunner?: "in-process" | "workers";
   /**
+   * How many synchronous `crawl_rules` / `crawl_render` passes this process
+   * runs at once (29f G2); one more is refused `SERVER_BUSY` (503) before
+   * anything is claimed. A positive whole number; `DEFAULT_API_MAX_RUNS` (3)
+   * when absent. The entrypoints read it from `ARIADNE_API_MAX_RUNS`
+   * (`parseApiMaxRuns`).
+   */
+  maxApiRuns?: number;
+  /**
+   * How many synchronous `crawl_rules` / `crawl_render` passes one tenant may
+   * have running at once across every API process over the database (29f G2);
+   * one more is refused `TENANT_BUSY` (429) and nothing is written. A positive
+   * whole number; `DEFAULT_TENANT_MAX_API_RUNS` (1) when absent. The
+   * entrypoints read it from `ARIADNE_TENANT_MAX_API_RUNS`
+   * (`parseTenantMaxApiRuns`).
+   */
+  maxApiRunsPerTenant?: number;
+  /**
    * The worker clock this service runs on (src/worker/timing.ts): how often it
    * heartbeats its instance, and how long a silent instance stays live for the
    * "held" questions (`queuePosition`, `crawl_mark_failed`, `crawl_resume`).

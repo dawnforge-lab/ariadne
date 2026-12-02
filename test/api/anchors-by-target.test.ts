@@ -35,7 +35,7 @@ import { runMigrations } from "../../src/db/migrate.js";
 import { crawls, links, pages } from "../../src/db/schema.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 import { LOCAL_TENANT, parseTenant } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { mkDiscovery } from "../rules/mk-discovery.js";
 import { mkPage } from "../rules/mk-page.js";
 
@@ -159,7 +159,7 @@ beforeAll(async () => {
   await runMigrations(db);
   exportDir = await mkdtemp(join(tmpdir(), "ariadne-anchors-"));
   const config: ServiceConfig = {
-    credentialKeys: TEST_CREDENTIAL_KEYS, allowedDomains: [], exportDir, log: () => {},
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS, allowedDomains: [], exportDir, log: () => {},
   };
   service = new ApiService(db, config);
   api = createApiServer({ db, config: { ...config, token: TOKEN } });

@@ -51,7 +51,7 @@ import { JobRunner, parseTenantMaxRunning } from "../../src/worker/runner.js";
 import { crawlJobExecutor } from "../../src/worker/crawl-job.js";
 import { reapOnce, type ReapSummary } from "../../src/worker/reaper.js";
 import { timingWith } from "../../src/worker/timing.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { acquirePoolLock, type PoolLock } from "../helpers/pool-lock.js";
 
 const PAGE_DELAY_MS = 100;
@@ -76,7 +76,7 @@ const services: ApiService[] = [];
 
 function serviceConfig(log: string[], extra: Partial<ServiceConfig> = {}): ServiceConfig {
   return {
-    credentialKeys: TEST_CREDENTIAL_KEYS,
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
     allowedDomains: ["127.0.0.1"],
     crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
     exportDir,

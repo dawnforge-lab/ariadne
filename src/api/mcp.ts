@@ -91,6 +91,7 @@ import {
   ServiceError,
   type ServiceErrorCode,
 } from "./service.js";
+import { refusalBody } from "./errors.js";
 
 /** The metric scopes, as a tool description says them. */
 const METRIC_SCOPES_HINT = METRIC_SCOPES.join(" | ");
@@ -255,7 +256,7 @@ export function createMcpServer({ db, config }: CreateMcpServerOpts): AriadneMcp
       return json(await fn());
     } catch (error) {
       if (error instanceof ServiceError) {
-        return jsonError({ error: error.message, code: error.code });
+        return jsonError(refusalBody(error));
       }
       const correlationId = randomUUID();
       log(`mcp: internal error ${correlationId} ${tool} — ${stackOf(error)}`);
@@ -820,6 +821,8 @@ export function createMcpServer({ db, config }: CreateMcpServerOpts): AriadneMcp
         "honour). It is refused with code HOST_BUSY (409) while another crawl or " +
         "render pass is fetching the same site (the same host and port): two at " +
         "once would together break its politeness limits; ask again when that ends. " +
+        "It is refused with SERVER_BUSY (503) when this server is at its run limit, " +
+        "TENANT_BUSY (429) when this tenant is; retryAfterSeconds says when to ask again. " +
         "It is also refused before any page is rendered when the browser " +
         "cannot be pointed at the site: the error starts 'the render pass could not " +
         "start:' and ends with (CRAWL_TARGET_BLOCKED) — the crawl's own name " +
@@ -900,6 +903,8 @@ export function createMcpServer({ db, config }: CreateMcpServerOpts): AriadneMcp
         "only orphaned because the page linking to it has not been fetched yet). " +
         "Refused too for a crawl that never ran — paused or cancelled while still " +
         "queued, so it has no discovery evidence and nothing to judge. " +
+        "Refused with SERVER_BUSY (503) when this server is at its run limit, " +
+        "TENANT_BUSY (429) when this tenant is; retryAfterSeconds says when to ask again. " +
         "Running it a second time re-judges the crawl with the current ruleset.",
       inputSchema: strictInput({ crawlId: crawlIdField() }),
     },
@@ -2649,11 +2654,14 @@ function json(value: unknown): CallToolResult {
 
 /**
  * The refusal shape: the same body the HTTP transport sends — `{error, code}`
- * for a `ServiceError` (27c Deviation 10), `{error, correlationId}` for a defect.
+ * for a `ServiceError` (27c Deviation 10), with `retryAfterSeconds` when it
+ * carries one (29f: `SERVER_BUSY`, `TENANT_BUSY`), `{error, correlationId}`
+ * for a defect.
  */
 function jsonError(body: {
   error: string;
   code?: ServiceErrorCode;
+  retryAfterSeconds?: number;
   correlationId?: string;
 }): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(body) }], isError: true };

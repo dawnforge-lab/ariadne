@@ -30,7 +30,7 @@ import { createMcpServer, type AriadneMcpServer } from "../../src/api/mcp.js";
 import { LIST_MAX_URLS } from "../../src/api/config-schema.js";
 import type { ServiceConfig } from "../../src/api/config.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 
 const TOKEN = "test-token-scope-start-0123456789";
 const PAGE_DELAY_MS = 100;
@@ -200,7 +200,7 @@ beforeAll(async () => {
   blockerSite = await listen(blockerServer);
 
   const config: ServiceConfig = {
-    credentialKeys: TEST_CREDENTIAL_KEYS,
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
     allowedDomains: ["127.0.0.1"],
     crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
     exportDir,

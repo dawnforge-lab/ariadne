@@ -28,7 +28,7 @@
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { parseDbPoolMax } from "../db/pool-budget.js";
+import { parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
@@ -65,6 +65,9 @@ try {
   metricsToken = (process.env["ARIADNE_METRICS_TOKEN"] ?? "").trim() || null;
   assertMetricsTokenDistinct(metricsToken, config.token);
   const poolMax = parseDbPoolMax(process.env["ARIADNE_DB_POOL_MAX"]);
+  // The synchronous-run caps (29f G2): per process and per tenant.
+  const maxApiRuns = parseApiMaxRuns(process.env["ARIADNE_API_MAX_RUNS"]);
+  const maxApiRunsPerTenant = parseTenantMaxApiRuns(process.env["ARIADNE_TENANT_MAX_API_RUNS"]);
   db = createDb(config.databaseUrl, { poolMax });
   registerPoolMetrics(db, "api");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
@@ -78,6 +81,8 @@ try {
       allowedDomains: config.allowedDomains,
       credentialKeys,
       credentialRetentionDays,
+      maxApiRuns,
+      maxApiRunsPerTenant,
       crawlRunner: "workers",
       // A scheduler candidate (28c): it starts with the instance, below, and
       // fires into the worker pool.

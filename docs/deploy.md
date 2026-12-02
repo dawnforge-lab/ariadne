@@ -34,6 +34,8 @@ Every process (API, worker, MCP): `ARIADNE_DB_POOL_MAX` (default 10), the size o
 
 API: `ARIADNE_API_TOKEN` (at least 16 characters), `ARIADNE_API_HOST=0.0.0.0` (the default 127.0.0.1 is unreachable from outside a container), `ARIADNE_API_PORT`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`. The API runs no crawls; it accepts and answers, and runs a reaper.
 
+API and stdio MCP: `crawl_rules` and `crawl_render` run synchronously in the process that took the call, and two caps bound them (Phase 29f). `ARIADNE_API_MAX_RUNS` (default 3) is how many such passes one process runs at once; one more is refused `SERVER_BUSY` (503) before anything is started. `ARIADNE_TENANT_MAX_API_RUNS` (default 1) is how many one tenant may have running at once across every API process over the database (a crashed process's pass does not count); one more is refused `TENANT_BUSY` (429) and nothing is written. Both refusals carry `Retry-After: 30` and `retryAfterSeconds: 30`. A pass holds main-pool connections while it runs, so keep `ARIADNE_API_MAX_RUNS` well under `ARIADNE_DB_POOL_MAX`. A bad value of either is a boot error.
+
 Worker: `ARIADNE_WORKER_HTTP_PORT`, `ARIADNE_WORKER_CONCURRENCY` (default 1), `ARIADNE_TENANT_MAX_RUNNING`. Scale workers by running more containers.
 
 `ARIADNE_ALLOWED_DOMAINS` must be IDENTICAL on the API and on every worker. A worker whose list lacks a crawl's host pauses that crawl `not_allowed`, by design (Ruling R16): the allowlist is enforced where the fetching happens.

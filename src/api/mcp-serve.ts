@@ -26,7 +26,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { parseDbPoolMax } from "../db/pool-budget.js";
+import { parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
@@ -51,6 +51,9 @@ try {
   const credentialKeys = parseCredentialKeys(process.env);
   const credentialRetentionDays = parseCredentialRetentionDays(process.env);
   const poolMax = parseDbPoolMax(process.env["ARIADNE_DB_POOL_MAX"]);
+  // The synchronous-run caps (29f G2): per process and per tenant.
+  const maxApiRuns = parseApiMaxRuns(process.env["ARIADNE_API_MAX_RUNS"]);
+  const maxApiRunsPerTenant = parseTenantMaxApiRuns(process.env["ARIADNE_TENANT_MAX_API_RUNS"]);
   db = createDb(config.databaseUrl, { poolMax });
   registerPoolMetrics(db, "all");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
@@ -63,6 +66,8 @@ try {
       allowedDomains: config.allowedDomains,
       credentialKeys,
       credentialRetentionDays,
+      maxApiRuns,
+      maxApiRunsPerTenant,
       // Undefined means each field's own default — `exports/` and `renders/`; see
       // `ServiceConfig`.
       ...(config.exportDir === undefined ? {} : { exportDir: config.exportDir }),

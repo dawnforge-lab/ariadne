@@ -78,6 +78,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { jobs } from "../db/schema.js";
 import { ServiceError } from "../api/errors.js";
+import { BUSY_RETRY_AFTER_SECONDS } from "../api/run-slots.js";
 import { EXTRACTION_VERSION } from "../crawl/versions.js";
 import { RULESET_VERSION } from "../rules/registry/registry.js";
 import { describeError } from "../errors.js";
@@ -197,6 +198,64 @@ const FETCHING_KINDS: readonly JobKind[] = ["crawl", "render"];
 
 async function takeHostClaimLock(tx: Writer): Promise<void> {
   await tx.execute(sql`select pg_advisory_xact_lock(${HOST_CLAIM_LOCK}::bigint)`);
+}
+
+/**
+ * The first key of the transaction-level advisory lock a synchronous render or
+ * rules start takes, per tenant, before it counts that tenant's running passes
+ * (`withPinnedJob`'s `maxPerTenant`, 29f G2); the second key is
+ * `hashtext(<tenant>)`. Two starts of one tenant take turns, so neither can
+ * miss the other's pass in its count. A two-key lock lives in its own key
+ * space, apart from the one-key `HOST_CLAIM_LOCK` and `SCHEDULER_LOCK`; the
+ * value is distinct from both all the same. Two tenants whose names hash alike
+ * share turns, never a count.
+ */
+export const TENANT_API_RUN_LOCK = 2_029_006_001;
+
+async function takeTenantApiRunLock(tx: Writer, tenant: TenantId): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(${TENANT_API_RUN_LOCK}::int, hashtext(${tenant}))`);
+}
+
+/**
+ * `TENANT_BUSY` when `tenant` already has `maxPerTenant` synchronous passes
+ * running — `render` or `rules` jobs pinned to an API process (any of them)
+ * whose holder is live (`liveHolderSql`): a crashed process's pass does not
+ * lock its tenant out until a reaper runs. `self`, the job the caller has just
+ * inserted in this transaction, is not counted. Called under
+ * `takeTenantApiRunLock`. The sentence names the tenant's own oldest running
+ * pass — the count reads that tenant's rows only — never another tenant's.
+ */
+async function refuseBusyTenant(
+  tx: Writer,
+  tenant: TenantId,
+  self: string,
+  maxPerTenant: number,
+  deadAfterMs: number,
+): Promise<void> {
+  const result = await tx.execute<{ n: number; crawl_id: string | null; kind: string | null }>(sql`
+    with running as (
+      select j.id, j.crawl_id, j.kind, j.claimed_at
+        from jobs j
+       where j.tenant_id = ${tenant} and j.status = 'running' and j.kind in ('render', 'rules')
+         and j.pinned_to is not null and j.id <> ${self}
+         and ${liveHolderSql(deadAfterMs)})
+    select (select count(*)::int from running) as n, oldest.crawl_id, oldest.kind
+      from (select 1) one
+      left join lateral (select r.crawl_id, r.kind from running r order by r.claimed_at, r.id limit 1) oldest
+        on true`);
+  const row = result.rows[0];
+  if (row === undefined) throw new Error(`refuseBusyTenant: the count for tenant ${tenant} returned no row`);
+  const n = Number(row.n);
+  if (n < maxPerTenant) return;
+  if (row.crawl_id === null || row.kind === null) {
+    throw new Error(`refuseBusyTenant: ${n} running pass(es) counted for tenant ${tenant}, but none was read`);
+  }
+  throw new ServiceError(
+    "TENANT_BUSY",
+    `this tenant already has ${n} judgement or render pass(es) running (crawl ${row.crawl_id}: ${row.kind}), ` +
+      "its limit (ARIADNE_TENANT_MAX_API_RUNS); nothing was started — ask again when it ends",
+    { retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS },
+  );
 }
 
 /**
@@ -748,6 +807,16 @@ export async function settleCrawlJob(
  * `held`, when given, carries this job's id while it runs, so the process's
  * heartbeat stamps it (`heartbeat`): the row's `heartbeat_at` stays fresh as
  * a running claimed job's does.
+ *
+ * THE TENANT CAP (29f G2), when `maxPerTenant` is given: in the same
+ * transaction as the insert — and, for a render, the host check — under a
+ * per-tenant advisory lock (`TENANT_API_RUN_LOCK`), the tenant's running
+ * pinned render and rules jobs with a live holder are counted, this one
+ * excluded; at or over the cap the call is refused `TENANT_BUSY` and the
+ * transaction rolls back, so no row stays. The count runs AFTER the crawl's
+ * own busy check and the host check, so every earlier refusal (`CONFLICT`,
+ * `HOST_BUSY`) keeps its code. With a cap, a rules job's insert runs in a
+ * transaction too (without one it stays a lone statement on the pool).
  */
 export async function withPinnedJob<T>(
   db: Db,
@@ -758,10 +827,16 @@ export async function withPinnedJob<T>(
     instanceId: string;
     deadAfterMs?: number;
     held?: Set<string>;
+    /** The tenant cap: how many passes the tenant may have running, this one included. */
+    maxPerTenant?: number;
   },
   run: () => Promise<T>,
 ): Promise<T> {
   const deadAfterMs = input.deadAfterMs ?? DEFAULT_TIMING.deadAfter;
+  const maxPerTenant = input.maxPerTenant;
+  if (maxPerTenant !== undefined && (!Number.isInteger(maxPerTenant) || maxPerTenant < 1)) {
+    throw new Error(`withPinnedJob: maxPerTenant must be a positive whole number, got ${String(maxPerTenant)}`);
+  }
   const id = `job_${randomUUID()}`;
   const now = new Date();
   const values: typeof jobs.$inferInsert = {
@@ -777,11 +852,14 @@ export async function withPinnedJob<T>(
     rulesetVersion: RULESET_VERSION,
     extractionVersion: EXTRACTION_VERSION,
   };
-  if (input.kind === "render") {
+  if (input.kind === "render" || maxPerTenant !== undefined) {
     await db.transaction(async (tx) => {
-      await takeHostClaimLock(tx);
+      // Lock order, everywhere: the engine-wide host lock before a tenant's.
+      if (input.kind === "render") await takeHostClaimLock(tx);
+      if (maxPerTenant !== undefined) await takeTenantApiRunLock(tx, input.tenant);
       await insertLive(tx, input.crawlId, input.kind, values, deadAfterMs);
-      await refuseBusyHost(tx, input.crawlId, deadAfterMs);
+      if (input.kind === "render") await refuseBusyHost(tx, input.crawlId, deadAfterMs);
+      if (maxPerTenant !== undefined) await refuseBusyTenant(tx, input.tenant, id, maxPerTenant, deadAfterMs);
     });
   } else {
     await insertLive(db, input.crawlId, input.kind, values, deadAfterMs);

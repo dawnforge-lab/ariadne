@@ -50,7 +50,7 @@ import { registerInstance } from "../../src/worker/instance.js";
 import { reapOnce } from "../../src/worker/reaper.js";
 import { timingWith } from "../../src/worker/timing.js";
 import { LOCAL_TENANT, parseTenant } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { acquirePoolLock } from "../helpers/pool-lock.js";
 import { insertSchedule, newScheduleId } from "../../src/schedule/store.js";
 
@@ -171,7 +171,7 @@ beforeAll(async () => {
   site = `http://127.0.0.1:${address.port}`;
 
   const config = {
-    credentialKeys: TEST_CREDENTIAL_KEYS,
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
     allowedDomains: ["127.0.0.1"],
     crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
     exportDir,

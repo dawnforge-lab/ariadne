@@ -25,7 +25,7 @@ import { LOCAL_TENANT, parseTenant } from "../../src/tenant.js";
 import { runRulesLink } from "../../src/rules/rules-link.js";
 import { buildRegistry } from "../../src/rules/index.js";
 import { ServiceError } from "../../src/api/errors.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 
 const TOKEN = "test-token-render-link-0123456789";
 
@@ -118,7 +118,7 @@ beforeAll(async () => {
   api = createApiServer({
     db,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       token: TOKEN,
       allowedDomains: ["127.0.0.1"],
       crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },

@@ -193,6 +193,11 @@ export interface CreateDemoServerOpts {
   credentialKeys: CredentialKeys;
   /** Test seam only — the demo entrypoint never passes it. Same contract as ApiServerConfig.crawlDefaults. */
   crawlDefaults?: ServiceConfig["crawlDefaults"];
+  /**
+   * Test seam only — the demo entrypoint never passes it: `ServiceConfig.maxApiRunsPerTenant`.
+   * The suite runs its files in parallel as the one tenant the demo signs as.
+   */
+  maxApiRunsPerTenant?: number;
   renderDir?: string;
   exportDir?: string;
   log?: (line: string) => void;
@@ -219,6 +224,7 @@ export function createDemoServer(opts: CreateDemoServerOpts): DemoServer {
       allowAnyPublicHost: true,
       credentialKeys: opts.credentialKeys,
       ...(opts.crawlDefaults === undefined ? {} : { crawlDefaults: opts.crawlDefaults }),
+      ...(opts.maxApiRunsPerTenant === undefined ? {} : { maxApiRunsPerTenant: opts.maxApiRunsPerTenant }),
       ...(opts.renderDir === undefined ? {} : { renderDir: opts.renderDir }),
       ...(opts.exportDir === undefined ? {} : { exportDir: opts.exportDir }),
       ...(opts.log === undefined ? {} : { log: opts.log }),

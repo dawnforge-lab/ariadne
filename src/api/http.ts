@@ -209,7 +209,7 @@ import { checkBearer } from "./auth.js";
 import { DIFF_THRESHOLD_SPECS } from "./crawl-diff.js";
 import { serveOps } from "../ops/serve.js";
 import { parseTenant, type TenantId } from "../tenant.js";
-import { unknownQueryParameterMessage } from "./errors.js";
+import { refusalBody, unknownQueryParameterMessage } from "./errors.js";
 import { detailOf } from "../errors.js";
 import {
   ApiService,
@@ -271,6 +271,12 @@ const STATUS_FOR: Record<ServiceErrorCode, number> = {
   // 28a: no tenant named, or a tenant that is not a valid key — both 400.
   TENANT_REQUIRED: 400,
   INVALID_TENANT: 400,
+  // 29f: this process is at its synchronous-run limit (ARIADNE_API_MAX_RUNS) —
+  // the server, not the request, is the reason; `Retry-After` says when.
+  SERVER_BUSY: 503,
+  // 29f: the calling tenant is at its run limit (ARIADNE_TENANT_MAX_API_RUNS):
+  // too many requests of its own; `Retry-After` says when.
+  TENANT_BUSY: 429,
 };
 
 export interface CreateApiServerOpts {
@@ -989,7 +995,7 @@ async function handle(
     tenant = tenantOf(req.headers["x-ariadne-tenant"]);
   } catch (error) {
     if (!(error instanceof ServiceError)) throw error;
-    sendJson(res, STATUS_FOR[error.code], { error: error.message, code: error.code });
+    sendRefusal(res, error);
     req.resume();
     return;
   }
@@ -1069,7 +1075,7 @@ async function handle(
     else sendJson(res, reply.status, reply.body);
   } catch (error) {
     if (error instanceof ServiceError) {
-      sendJson(res, STATUS_FOR[error.code], { error: error.message, code: error.code });
+      sendRefusal(res, error);
       return;
     }
     // Everything else is a defect of ours. The caller gets an id; the log gets
@@ -1371,15 +1377,35 @@ function drainOrGone(res: ServerResponse): Promise<boolean> {
   });
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const payload = Buffer.from(`${JSON.stringify(body)}\n`, "utf8");
   res.writeHead(status, {
+    ...extraHeaders,
     "content-type": "application/json; charset=utf-8",
     "content-length": String(payload.length),
     // Crawl status changes under the reader; nothing here is cacheable.
     "cache-control": "no-store",
   });
   res.end(payload);
+}
+
+/**
+ * A `ServiceError` as the caller reads it: its status, `{error, code}` and —
+ * when the error says when to ask again (`SERVER_BUSY`, `TENANT_BUSY`) —
+ * `retryAfterSeconds` in the body and the same number as `Retry-After`.
+ */
+function sendRefusal(res: ServerResponse, error: ServiceError): void {
+  sendJson(
+    res,
+    STATUS_FOR[error.code],
+    refusalBody(error),
+    error.retryAfterSeconds === undefined ? {} : { "retry-after": String(error.retryAfterSeconds) },
+  );
 }
 
 /** Bound a caller's own path segment before it is echoed in a 404. */

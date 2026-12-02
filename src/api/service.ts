@@ -167,6 +167,8 @@ import {
   type Writer,
 } from "../worker/jobs.js";
 import { heartbeat, registerInstance, stopInstance } from "../worker/instance.js";
+import { DEFAULT_API_MAX_RUNS, DEFAULT_TENANT_MAX_API_RUNS } from "../db/pool-budget.js";
+import { BUSY_RETRY_AFTER_SECONDS, RunSlots } from "./run-slots.js";
 import { timingWith, type Timing } from "../worker/timing.js";
 import { JobRunner } from "../worker/runner.js";
 import { crawlJobExecutor, storedCredentialsOf } from "../worker/crawl-job.js";
@@ -2723,6 +2725,14 @@ export class ApiService {
   private readonly pinnedJobs = new Set<string>();
   /** `ServiceConfig.timing` over the defaults: heartbeat period, liveness window. */
   private readonly timing: Timing;
+  /**
+   * This process's synchronous-run slots (`ServiceConfig.maxApiRuns`, 29f G2):
+   * `crawl_rules` and `crawl_render` take one before they claim, and a call
+   * that finds none is refused `SERVER_BUSY`.
+   */
+  private readonly runSlots: RunSlots;
+  /** `ServiceConfig.maxApiRunsPerTenant`, validated: `withPinnedJob`'s `maxPerTenant`. */
+  private readonly maxApiRunsPerTenant: number;
   /** The in-process runner, built with the instance on first need. */
   private runner: Promise<JobRunner> | null = null;
   /** The in-process credential retention sweep's timer (R15); null in `workers` mode. */
@@ -2797,6 +2807,13 @@ export class ApiService {
     this.exportDir = resolvePath(config.exportDir ?? joinPath(process.cwd(), "exports"));
     this.renderDir = resolvePath(config.renderDir ?? joinPath(process.cwd(), RENDER_HTML_DIR));
     this.timing = timingWith(config.timing);
+    // The two run caps (29f G2), refused here naming the field, never read as
+    // a default: absent is the default, anything present must be one.
+    const maxApiRuns = config.maxApiRuns ?? DEFAULT_API_MAX_RUNS;
+    assertPositiveWhole(maxApiRuns, "ServiceConfig.maxApiRuns");
+    this.runSlots = new RunSlots(maxApiRuns);
+    this.maxApiRunsPerTenant = config.maxApiRunsPerTenant ?? DEFAULT_TENANT_MAX_API_RUNS;
+    assertPositiveWhole(this.maxApiRunsPerTenant, "ServiceConfig.maxApiRunsPerTenant");
     this.crawlRunner = config.crawlRunner ?? "in-process";
     if (this.crawlRunner !== "in-process" && this.crawlRunner !== "workers") {
       throw new Error(
@@ -4849,12 +4866,26 @@ export class ApiService {
     // The driver's own render-lease check would also refuse a second pass, but
     // only once the first has leased a row; this hold covers the whole call,
     // reads included.
-    const instanceId = await this.instanceId();
+    //
+    // Before the claim, one of this process's run slots (29f G2): none free is
+    // `SERVER_BUSY` with nothing written. The claim then counts the tenant's
+    // running passes (`maxPerTenant`, `TENANT_BUSY`). The slot is given back in
+    // `finally`, whatever happened — a pass that threw included.
+    const release = this.takeRunSlot();
     let summary: RenderPassSummary;
     try {
+      const instanceId = await this.instanceId();
       summary = await withPinnedJob(
         this.db,
-        { tenant, crawlId, kind: "render", instanceId, deadAfterMs: this.timing.deadAfter, held: this.pinnedJobs },
+        {
+          tenant,
+          crawlId,
+          kind: "render",
+          instanceId,
+          deadAfterMs: this.timing.deadAfter,
+          held: this.pinnedJobs,
+          maxPerTenant: this.maxApiRunsPerTenant,
+        },
         () =>
           runRenderLink(this.db, this.vault, tenant, crawlId, {
             ...(input.urls === undefined ? {} : { urls: input.urls }),
@@ -4882,6 +4913,8 @@ export class ApiService {
         }
       }
       throw error;
+    } finally {
+      release();
     }
 
     return {
@@ -4978,11 +5011,23 @@ export class ApiService {
     // in flight already meets the hold. A claim taken after the read left that
     // window open, and a resume landing in it moved the crawl to `queued`
     // under a run that had read it `paused`.
-    const instanceId = await this.instanceId();
+    //
+    // Before the claim, one of this process's run slots (29f G2), given back in
+    // `finally` whatever happened: as `renderCrawl`.
+    const release = this.takeRunSlot();
     try {
+      const instanceId = await this.instanceId();
       return await withPinnedJob(
         this.db,
-        { tenant, crawlId, kind: "rules", instanceId, deadAfterMs: this.timing.deadAfter, held: this.pinnedJobs },
+        {
+          tenant,
+          crawlId,
+          kind: "rules",
+          instanceId,
+          deadAfterMs: this.timing.deadAfter,
+          held: this.pinnedJobs,
+          maxPerTenant: this.maxApiRunsPerTenant,
+        },
         () => runRulesLink(this.db, tenant, crawlId, this.registry),
       );
     } catch (error) {
@@ -4998,7 +5043,25 @@ export class ApiService {
         }
       }
       throw error;
+    } finally {
+      release();
     }
+  }
+
+  /**
+   * One of this process's synchronous-run slots (29f G2), as the function that
+   * gives it back, or `SERVER_BUSY` when every one is taken. Nothing is
+   * written either way: the slot is taken before the claim.
+   */
+  private takeRunSlot(): () => void {
+    const release = this.runSlots.tryTake();
+    if (release !== null) return release;
+    throw new ServiceError(
+      "SERVER_BUSY",
+      `this server is already running ${this.runSlots.inUse} judgement or render passes, its limit ` +
+        `(ARIADNE_API_MAX_RUNS); nothing was started — ask again in ${BUSY_RETRY_AFTER_SECONDS} seconds`,
+      { retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS },
+    );
   }
 
   /**
@@ -9841,6 +9904,13 @@ function asEvidence(value: unknown, crawlId: string, ruleId: string): Record<str
     );
   }
   return value as Record<string, unknown>;
+}
+
+/** A config number that must be a positive whole number, refused naming its field. */
+function assertPositiveWhole(value: number, field: string): void {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${field} must be a positive whole number, got ${String(value)}`);
+  }
 }
 
 function push(index: Map<string, string[]>, key: string, value: string): void {

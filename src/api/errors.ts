@@ -21,6 +21,12 @@
  * together break the site's politeness limits (hard rule 9). Nothing about
  * the crawl is wrong; ask again when that work ends. The sentence names the
  * host key only, never the other crawl.
+ * `SERVER_BUSY` (29f, a 503): this API process already runs as many
+ * synchronous judgement or render passes as `ARIADNE_API_MAX_RUNS` allows.
+ * `TENANT_BUSY` (29f, a 429): the calling tenant already has as many running,
+ * across every API process, as `ARIADNE_TENANT_MAX_API_RUNS` allows; the
+ * sentence names that tenant's own crawl, never another's. Both carry
+ * `retryAfterSeconds` (and HTTP's `Retry-After`); nothing was started.
  */
 export type ServiceErrorCode =
   | "VALIDATION"
@@ -30,7 +36,9 @@ export type ServiceErrorCode =
   | "CREDENTIALS_REQUIRED"
   | "HOST_BUSY"
   | "TENANT_REQUIRED"
-  | "INVALID_TENANT";
+  | "INVALID_TENANT"
+  | "SERVER_BUSY"
+  | "TENANT_BUSY";
 
 /**
  * A refusal with a reason the caller may be shown.
@@ -40,15 +48,41 @@ export type ServiceErrorCode =
  * — never from a stack, a file path or an internal hostname (Talos obligation
  * 6). Anything that is NOT a `ServiceError` is a defect, and the transport
  * turns it into a 500 with a correlation id, keeping the detail in the log.
+ *
+ * `retryAfterSeconds`, when set, is when the caller may usefully ask again: a
+ * transport sends it as `Retry-After` (HTTP) and as `retryAfterSeconds` beside
+ * `{error, code}` (both). A positive whole number, or the construction throws.
  */
 export class ServiceError extends Error {
+  readonly retryAfterSeconds: number | undefined;
+
   constructor(
     readonly code: ServiceErrorCode,
     message: string,
+    opts: { retryAfterSeconds?: number } = {},
   ) {
     super(message);
     this.name = "ServiceError";
+    const after = opts.retryAfterSeconds;
+    if (after !== undefined && (!Number.isInteger(after) || after < 1)) {
+      throw new Error(`ServiceError: retryAfterSeconds must be a positive whole number, got ${String(after)}`);
+    }
+    this.retryAfterSeconds = after;
   }
+}
+
+/**
+ * The refusal body both transports send for a `ServiceError`: `{error, code}`,
+ * plus `retryAfterSeconds` when the error carries one.
+ */
+export function refusalBody(error: ServiceError): {
+  error: string;
+  code: ServiceErrorCode;
+  retryAfterSeconds?: number;
+} {
+  return error.retryAfterSeconds === undefined
+    ? { error: error.message, code: error.code }
+    : { error: error.message, code: error.code, retryAfterSeconds: error.retryAfterSeconds };
 }
 
 /**
