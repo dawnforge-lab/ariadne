@@ -18,7 +18,7 @@
  *
  * Optional: `ARIADNE_WORKER_CONCURRENCY` (crawls at once, default 1),
  * `ARIADNE_TENANT_MAX_RUNNING` (the pool's per-tenant cap, default 1),
- * `ARIADNE_DB_POOL_MAX` (the main database pool size, default 10),
+ * `ARIADNE_DB_POOL_MAX` (the main database pool size, default 14),
  * `ARIADNE_METRICS_TOKEN`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`.
  *
  * PROCESS TRUST IS NOT HERE, AND MUST NOT BE. The test-only crawl fields that
@@ -35,7 +35,7 @@
  */
 import { closeDb, createDb } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { parseDbPoolMax } from "../db/pool-budget.js";
+import { assertPoolBudget, parseDbPoolMax } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
@@ -95,13 +95,16 @@ function loadWorkerEnv(env: NodeJS.ProcessEnv): WorkerEnv {
     );
   }
   const metrics = (env["ARIADNE_METRICS_TOKEN"] ?? "").trim();
+  const concurrency = plainPositiveInt("ARIADNE_WORKER_CONCURRENCY", env["ARIADNE_WORKER_CONCURRENCY"], DEFAULT_WORKER_CONCURRENCY);
+  const dbPoolMax = parseDbPoolMax(env["ARIADNE_DB_POOL_MAX"]);
+  assertPoolBudget("worker", { runs: concurrency, poolMax: dbPoolMax });
   return {
     heapCapMb,
     databaseUrl,
     httpPort,
-    concurrency: plainPositiveInt("ARIADNE_WORKER_CONCURRENCY", env["ARIADNE_WORKER_CONCURRENCY"], DEFAULT_WORKER_CONCURRENCY),
+    concurrency,
     maxRunningPerTenant: parseTenantMaxRunning(env["ARIADNE_TENANT_MAX_RUNNING"]),
-    dbPoolMax: parseDbPoolMax(env["ARIADNE_DB_POOL_MAX"]),
+    dbPoolMax,
     metricsToken: metrics === "" ? null : metrics,
     allowedDomains: parseAllowedDomains(rawDomains),
     // Each names its own variable in its refusal; both read the whole

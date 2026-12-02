@@ -4,6 +4,11 @@ import {
   DEFAULT_API_MAX_RUNS,
   DEFAULT_DB_POOL_MAX,
   DEFAULT_TENANT_MAX_API_RUNS,
+  POOL_RESERVE,
+  RENDER_RUN_PEAK_CLIENTS,
+  RULES_RUN_PEAK_CLIENTS,
+  WORKER_JOB_PEAK_CLIENTS,
+  assertPoolBudget,
   parseApiMaxRuns,
   parseDbPoolMax,
   parseTenantMaxApiRuns,
@@ -13,8 +18,8 @@ const BAD = ["0", "04", " 4", "4e0", "x", "", "-1", "1.5"];
 
 describe("parseDbPoolMax", () => {
   it("unset is the default, a plain positive whole number is itself", () => {
-    expect(parseDbPoolMax(undefined)).toBe(10);
-    expect(DEFAULT_DB_POOL_MAX).toBe(10);
+    expect(parseDbPoolMax(undefined)).toBe(14);
+    expect(DEFAULT_DB_POOL_MAX).toBe(14);
     expect(parseDbPoolMax("4")).toBe(4);
   });
 
@@ -46,6 +51,32 @@ describe("parseTenantMaxApiRuns (29f G2)", () => {
   it.each(BAD)("refuses %j by name", (raw) => {
     expect(() => parseTenantMaxApiRuns(raw)).toThrow(
       /ARIADNE_TENANT_MAX_API_RUNS must be a positive whole number/,
+    );
+  });
+});
+
+describe("assertPoolBudget (29f G2)", () => {
+  it("pins the measured peaks and the reserve", () => {
+    expect([RULES_RUN_PEAK_CLIENTS, RENDER_RUN_PEAK_CLIENTS, WORKER_JOB_PEAK_CLIENTS, POOL_RESERVE]).toEqual([2, 4, 4, 2]);
+  });
+
+  it("the defaults fit: the API at 3 runs needs exactly the default pool of 14, and 13 does not", () => {
+    expect(() => assertPoolBudget("api", { runs: DEFAULT_API_MAX_RUNS, poolMax: DEFAULT_DB_POOL_MAX })).not.toThrow();
+    expect(() => assertPoolBudget("api", { runs: 3, poolMax: 13 })).toThrow(
+      "ARIADNE_API_MAX_RUNS (3) × 4 clients per run + 2 reserved = 14 exceeds ARIADNE_DB_POOL_MAX (13)",
+    );
+  });
+
+  it("the API refuses runs that cannot fit, naming both variables", () => {
+    expect(() => assertPoolBudget("api", { runs: 5, poolMax: 14 })).toThrow(
+      /ARIADNE_API_MAX_RUNS \(5\).*ARIADNE_DB_POOL_MAX \(14\)/,
+    );
+  });
+
+  it("the worker needs concurrency x the job peak + the reserve", () => {
+    expect(() => assertPoolBudget("worker", { runs: 3, poolMax: 14 })).not.toThrow();
+    expect(() => assertPoolBudget("worker", { runs: 4, poolMax: 14 })).toThrow(
+      "ARIADNE_WORKER_CONCURRENCY (4) × 4 clients per run + 2 reserved = 18 exceeds ARIADNE_DB_POOL_MAX (14)",
     );
   });
 });

@@ -23,12 +23,12 @@
  * lock it fires due schedules into the worker pool; the service stops it first
  * when it closes.
  *
- * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 10; the
+ * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 14; the
  * process opens up to one more connection for its heartbeat).
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
-import { parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
+import { assertPoolBudget, parseApiMaxRuns, parseDbPoolMax, parseTenantMaxApiRuns } from "../db/pool-budget.js";
 import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
@@ -68,6 +68,7 @@ try {
   // The synchronous-run caps (29f G2): per process and per tenant.
   const maxApiRuns = parseApiMaxRuns(process.env["ARIADNE_API_MAX_RUNS"]);
   const maxApiRunsPerTenant = parseTenantMaxApiRuns(process.env["ARIADNE_TENANT_MAX_API_RUNS"]);
+  assertPoolBudget("api", { runs: maxApiRuns, poolMax });
   db = createDb(config.databaseUrl, { poolMax });
   registerPoolMetrics(db, "api");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse

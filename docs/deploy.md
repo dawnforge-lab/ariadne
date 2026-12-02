@@ -30,7 +30,7 @@ A worker with `ARIADNE_WORKER_CONCURRENCY` above 1 holds more live memory and ne
 
 Common: `ARIADNE_HEAP_MB` (see Heap cap), `DATABASE_URL` (Postgres 16+), `ARIADNE_CREDENTIALS_KEY` (`<id>:<base64 of 32 bytes>`), `ARIADNE_ALLOWED_DOMAINS` (comma-separated; empty refuses every crawl), optional `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`, `ARIADNE_METRICS_TOKEN` (must differ from the API token; unset means `/metrics` is 404).
 
-Every process (API, worker, MCP): `ARIADNE_DB_POOL_MAX` (default 10), the size of its main Postgres connection pool. Each process opens up to `ARIADNE_DB_POOL_MAX` + 1 connections: the extra one is a dedicated heartbeat (liveness) connection, so a saturated main pool cannot make a live process look dead. Size Postgres `max_connections` for processes x (`ARIADNE_DB_POOL_MAX` + 1). A bad value is a boot error.
+Every process (API, worker, MCP): `ARIADNE_DB_POOL_MAX` (default 14), the size of its main Postgres connection pool. Each process opens up to `ARIADNE_DB_POOL_MAX` + 1 connections: the extra one is a dedicated heartbeat (liveness) connection, so a saturated main pool cannot make a live process look dead. Size Postgres `max_connections` for processes x (`ARIADNE_DB_POOL_MAX` + 1). A bad value is a boot error.
 
 API: `ARIADNE_API_TOKEN` (at least 16 characters), `ARIADNE_API_HOST=0.0.0.0` (the default 127.0.0.1 is unreachable from outside a container), `ARIADNE_API_PORT`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`. The API runs no crawls; it accepts and answers, and runs a reaper.
 

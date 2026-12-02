@@ -89,3 +89,28 @@ describe("boot against a database that is not there", () => {
     expect(ran.stdout).toBe("");
   }, 90_000);
 });
+
+describe("boot refuses runs that cannot fit the pool (29f G2)", () => {
+  it("api: ARIADNE_API_MAX_RUNS=50 exits 1 naming the variable and the pool", async () => {
+    const ran = await boot("src/api/serve.ts", {
+      ARIADNE_API_TOKEN: "api-token-boot-test-0123456789",
+      ARIADNE_API_PORT: "0",
+      ARIADNE_ALLOWED_DOMAINS: "127.0.0.1",
+      ARIADNE_API_MAX_RUNS: "50",
+    });
+    expect(ran.code).toBe(1);
+    expect(ran.stderr).toMatch(/^ariadne api: cannot start — ARIADNE_API_MAX_RUNS \(50\) × 4 clients per run \+ 2 reserved = 202 exceeds ARIADNE_DB_POOL_MAX \(14\)/m);
+    expect(ran.stdout).toBe("");
+  }, 90_000);
+
+  it("worker: ARIADNE_WORKER_CONCURRENCY=50 exits 1 naming the variable and the pool", async () => {
+    const ran = await boot("src/worker/serve.ts", {
+      ARIADNE_WORKER_HTTP_PORT: "0",
+      ARIADNE_ALLOWED_DOMAINS: "127.0.0.1",
+      ARIADNE_WORKER_CONCURRENCY: "50",
+    });
+    expect(ran.code).toBe(1);
+    expect(ran.stderr).toMatch(/^ariadne worker: cannot start — ARIADNE_WORKER_CONCURRENCY \(50\) × 4 clients per run \+ 2 reserved = 202 exceeds ARIADNE_DB_POOL_MAX \(14\)/m);
+    expect(ran.stdout).toBe("");
+  }, 90_000);
+});

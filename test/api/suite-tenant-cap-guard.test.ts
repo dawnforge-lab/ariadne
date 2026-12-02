@@ -29,6 +29,8 @@ const TEST_DIR = join(ROOT, "test");
 const ALLOWED: Readonly<Record<string, string>> = {
   "test/api/run-caps.test.ts":
     "it is about the caps: its tenants are its own (runcaps-*) and each service sets the caps it tests",
+  "test/db/pool-peak.test.ts":
+    "its one service sets the cap; the other `credentialKeys` literal is `startWorker`'s options, which have no tenant API cap",
   "test/api/suite-tenant-cap-guard.test.ts": "this file: its fixtures are sources under test, not services",
 };
 

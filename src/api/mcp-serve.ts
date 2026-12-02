@@ -19,7 +19,7 @@
  * same reason `serve.ts` refuses it: the field an env var would eventually be
  * asked to carry is `allowPrivate`.
  *
- * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 10; the
+ * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 14; the
  * process opens up to one more connection for its heartbeat).
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";

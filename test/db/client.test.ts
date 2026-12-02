@@ -19,10 +19,10 @@ describe("createDb pools", () => {
     }
   });
 
-  it("defaults the main pool to 10", async () => {
+  it("defaults the main pool to 14", async () => {
     const db = createDb(databaseUrl());
     try {
-      expect(db.$pool.options.max).toBe(10);
+      expect(db.$pool.options.max).toBe(14);
     } finally {
       await closeDb(db);
     }

@@ -16,7 +16,7 @@
 - No fallbacks anywhere: a bad env value, a failed check or a timed-out close is an error with a sentence, never a default.
 - Migrations only through drizzle-kit (`npx drizzle-kit generate`) and `npm run db:migrate`. Never hand-write SQL into `drizzle/`.
 - New env vars, each with a default, a parse function that refuses bad input by name (the `parseTenantMaxRunning` form, src/worker/runner.ts:63–72), an entry in `.env.compose.example` and `docs/deploy.md`:
-  - `ARIADNE_DB_POOL_MAX` — default **10**
+  - `ARIADNE_DB_POOL_MAX` — default **14** (owner, 2026-12-02: measured render peak 4)
   - `ARIADNE_API_MAX_RUNS` — default **3**
   - `ARIADNE_TENANT_MAX_API_RUNS` — default **1**
 - Named constants: `POOL_RESERVE = 2`; `RENDER_CLOSE_TIMEOUT_MS = 10_000`; `RENDER_MAX_RELAUNCHES = 3`; `BUSY_RETRY_AFTER_SECONDS = 30`.

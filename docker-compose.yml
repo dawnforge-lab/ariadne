@@ -22,7 +22,7 @@ x-ariadne: &ariadne
     ARIADNE_ALLOWED_DOMAINS: ${ARIADNE_ALLOWED_DOMAINS-}
     ARIADNE_HEAP_MB: ${ARIADNE_HEAP_MB:?set ARIADNE_HEAP_MB}
     # Main Postgres pool size per process (29f); `:-` also covers an empty value.
-    ARIADNE_DB_POOL_MAX: ${ARIADNE_DB_POOL_MAX:-10}
+    ARIADNE_DB_POOL_MAX: ${ARIADNE_DB_POOL_MAX:-14}
 
 services:
   postgres:

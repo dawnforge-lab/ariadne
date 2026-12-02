@@ -6,7 +6,7 @@
  */
 
 /** `ARIADNE_DB_POOL_MAX` when it is not set. */
-export const DEFAULT_DB_POOL_MAX = 10;
+export const DEFAULT_DB_POOL_MAX = 14;
 
 /** `ARIADNE_API_MAX_RUNS` when it is not set. */
 export const DEFAULT_API_MAX_RUNS = 3;
@@ -43,6 +43,53 @@ export function parseApiMaxRuns(raw: string | undefined): number {
  */
 export function parseTenantMaxApiRuns(raw: string | undefined): number {
   return parsePositive("ARIADNE_TENANT_MAX_API_RUNS", raw, DEFAULT_TENANT_MAX_API_RUNS);
+}
+
+/**
+ * Main-pool clients kept free of runs: one HTTP read and the reaper. Heartbeats
+ * are on their own pool (`Db.$live`) and are not counted here.
+ */
+export const POOL_RESERVE = 2;
+
+/**
+ * The most main-pool clients one judgement (`runRulesLink`) run holds at once,
+ * MEASURED by test/db/pool-peak.test.ts (a sampler reading
+ * `totalCount - idleCount` every 5 ms over the fixture site crawl, pool 14):
+ * three runs read 2, 2, 2.
+ */
+export const RULES_RUN_PEAK_CLIENTS = 2;
+
+/**
+ * The most main-pool clients one render pass (`runRenderLink`) holds at once,
+ * measured the same way: three runs read 4, 3, 3, and the highest is pinned.
+ * It is one client per render worker (`renderConcurrency`, default 4), each
+ * leasing and writing through the main pool on its own.
+ */
+export const RENDER_RUN_PEAK_CLIENTS = 4;
+
+/**
+ * The most main-pool clients one worker job holds at once (a crawl, then its
+ * chained render and rules, on a worker of concurrency 1), measured the same
+ * way: three runs read 4, 4, 3, and the highest is pinned. The render link sets it.
+ */
+export const WORKER_JOB_PEAK_CLIENTS = 4;
+
+/**
+ * Refuse, at boot, settings whose runs cannot fit the main pool. API (and
+ * stdio MCP): `runs` passes at the larger of the rules and render peaks, plus
+ * the reserve. Worker: `runs` (its concurrency) jobs at the job peak, plus the
+ * reserve. The sentence names both variables and the arithmetic.
+ */
+export function assertPoolBudget(role: "api" | "worker", input: { runs: number; poolMax: number }): void {
+  const peak = role === "api" ? Math.max(RULES_RUN_PEAK_CLIENTS, RENDER_RUN_PEAK_CLIENTS) : WORKER_JOB_PEAK_CLIENTS;
+  const name = role === "api" ? "ARIADNE_API_MAX_RUNS" : "ARIADNE_WORKER_CONCURRENCY";
+  const need = input.runs * peak + POOL_RESERVE;
+  if (need > input.poolMax) {
+    throw new Error(
+      `${name} (${input.runs}) × ${peak} clients per run + ${POOL_RESERVE} reserved = ${need} ` +
+        `exceeds ARIADNE_DB_POOL_MAX (${input.poolMax})`,
+    );
+  }
 }
 
 /** Unset: `documentedDefault`. Set: a plain positive whole number, or a refusal naming `name`. */
