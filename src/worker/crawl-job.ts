@@ -67,7 +67,8 @@ import { describeShape, sameShape, shapeOf, type CrawlCredentials, type Credenti
 import type { CredentialRead, CredentialVault } from "../crawl/credential-vault.js";
 import { readScheduleChain } from "../crawl/insert-crawl.js";
 import type { TenantId } from "../tenant.js";
-import { enqueueJob, finishJob, type ClaimedJob, type JobOutcome } from "./jobs.js";
+import { enqueueJob, finishJob, jobError, type ClaimedJob, type JobOutcome } from "./jobs.js";
+import { describeError, detailOf } from "../errors.js";
 
 export interface CrawlJobDeps {
   db: Db;
@@ -333,7 +334,7 @@ async function runCrawlJob(deps: CrawlJobDeps, job: ClaimedJob, signal: AbortSig
     // (`lockRunOwnership`): a crawl adopted meanwhile is queued under ANOTHER
     // job, and is not ours to fail. A job no longer ours is settled already,
     // and `finishJob` leaves it so.
-    log(`${p}: crawl ${crawlId} threw — ${messageOf(error)}`);
+    log(`${p}: crawl ${crawlId} threw — ${detailOf(error)}`);
     try {
       await db.transaction(async (tx) => {
         const run = await lockRunOwnership(tx, crawlId, { jobId: job.id, instanceId: job.claimedBy });
@@ -348,13 +349,13 @@ async function runCrawlJob(deps: CrawlJobDeps, job: ClaimedJob, signal: AbortSig
             })
             .where(and(eq(crawls.id, crawlId), eq(crawls.status, "queued")));
         }
-        await finishJob(tx, job.id, "failed", failureReasonOf(error));
+        await finishJob(tx, job.id, "failed", jobError(describeError(error)));
       });
     } catch (recordError) {
       log(
         `${p}: crawl ${crawlId} (job ${job.id}) — the queue runner itself failed and could not ` +
           `record it, so the job is left as it was: ` +
-          messageOf(recordError),
+          detailOf(recordError),
       );
       throw recordError;
     }
@@ -412,8 +413,4 @@ async function pauseBeforeStart(
         : `${p}: crawl ${crawlId} paused (credentials_unreadable) before any request: it needs ` +
           `credentials and ${why}. crawl_resume with them continues it`,
   );
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -1,3 +1,5 @@
+import { inspect } from "node:util";
+
 /** `error.message` for an Error, else `String(error)`. */
 export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -94,4 +96,16 @@ function walk(start: unknown, maxDepth: number, seen: Set<unknown>): string {
  */
 export function describeError(error: unknown, opts: { maxDepth?: number } = {}): string {
   return walk(error, opts.maxDepth ?? DEFAULT_MAX_DEPTH, new Set());
+}
+
+/** How deep an operator's failure log follows `cause` and `errors`. */
+const INSPECT_DEPTH = 5;
+
+/**
+ * The operator's detail of a thrown value: `util.inspect`, so every `[cause]`
+ * and `[errors]` member shows with its stack. For log lines only — a client
+ * never reads this (internal causes stay inside the process).
+ */
+export function detailOf(error: unknown): string {
+  return inspect(error, { depth: INSPECT_DEPTH });
 }

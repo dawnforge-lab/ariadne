@@ -68,6 +68,7 @@ import { crawlAllowlistRefusal } from "../worker/crawl-job.js";
 import { NoCronSlotError, nextSlot } from "./cron.js";
 import type { StoredConfig } from "../crawl/insert-crawl.js";
 import type { ScheduleRow } from "./store.js";
+import { messageOf } from "../errors.js";
 
 export interface FireDeps {
   vault: CredentialVault;
@@ -357,8 +358,4 @@ async function advance(tx: Tx, deps: FireDeps, schedule: ScheduleRow, now: Date,
         "it a cron with one and enables it",
     );
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

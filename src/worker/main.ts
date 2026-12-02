@@ -59,6 +59,7 @@ import { registerInstance, stopInstance } from "./instance.js";
 import { assertTenantCap } from "./jobs.js";
 import { JobRunner } from "./runner.js";
 import { timingWith, type Timing } from "./timing.js";
+import { detailOf, messageOf } from "../errors.js";
 
 export interface StartWorkerOptions {
   db: Db;
@@ -245,7 +246,7 @@ function createOpsServer(db: Db, metricsToken: string | null, log: (line: string
         res.end(JSON.stringify({ error: "not found" }));
       })
       .catch((error: unknown) => {
-        log(`worker: ops handler failed — ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+        log(`worker: ops handler failed — ${detailOf(error)}`);
         if (!res.headersSent) {
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "internal error" }));
@@ -272,8 +273,4 @@ function closeServer(server: Server): Promise<void> {
     server.closeAllConnections();
     server.close((error) => (error === undefined ? resolve() : reject(error)));
   });
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

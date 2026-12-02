@@ -2142,6 +2142,27 @@ describe("failure containment", () => {
     }
   });
 
+  it("prints the cause chain in the 500 log, and keeps it off the wire", async () => {
+    const rig = await riggedServer({
+      select: () => {
+        throw new Error("outer", { cause: new Error("root-secret-cause") });
+      },
+    });
+    try {
+      const res = await call("GET", "/crawls/crawl_anything", { base: rig.base });
+      expect(res.status).toBe(500);
+      expect(res.body["error"]).toBe("internal error");
+      const correlationId = String(res.body["correlationId"]);
+      expect(Object.keys(res.body).sort()).toEqual(["correlationId", "error"]);
+      expect(JSON.stringify(res.body)).not.toContain("root-secret-cause");
+      const logged = rig.log.find((line) => line.includes(correlationId));
+      expect(logged, "no log line carried the correlation id").toBeDefined();
+      expect(logged).toContain("[cause]: Error: root-secret-cause");
+    } finally {
+      await rig.api.close();
+    }
+  });
+
   it("maps a render-pass DEFECT to 500, not to the 409 its message prefix once bought", async () => {
     // The exact error the reviewer named: `runRenderPass` throws this
     // `RangeError` for a bad renderConcurrency, and its message begins

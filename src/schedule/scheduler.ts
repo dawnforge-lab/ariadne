@@ -71,6 +71,7 @@ import pg from "pg";
 import type { Db } from "../db/client.js";
 import type { Timing } from "../worker/timing.js";
 import { fireDue, type FireDeps } from "./fire.js";
+import { messageOf } from "../errors.js";
 
 /** The advisory lock key every production scheduler contends for. */
 export const SCHEDULER_LOCK = 2_028_004_002;
@@ -374,8 +375,4 @@ export class Scheduler {
       this.deps.log(`scheduler ${this.instanceId}: ending the failed connection failed — ${messageOf(endError)}`);
     });
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

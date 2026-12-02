@@ -80,6 +80,7 @@ import { jobs } from "../db/schema.js";
 import { ServiceError } from "../api/errors.js";
 import { EXTRACTION_VERSION } from "../crawl/versions.js";
 import { RULESET_VERSION } from "../rules/registry/registry.js";
+import { describeError } from "../errors.js";
 import { DEFAULT_TIMING } from "./timing.js";
 import type { TenantId } from "../tenant.js";
 
@@ -792,7 +793,7 @@ export async function withPinnedJob<T>(
   } catch (error) {
     input.held?.delete(id);
     try {
-      await finishJob(db, id, "failed", messageOf(error));
+      await finishJob(db, id, "failed", jobError(describeError(error)));
     } catch (finishError) {
       // Both, never one in place of the other (rule 7).
       throw new AggregateError(
@@ -853,8 +854,4 @@ export function jobError(message: string): string {
   const first = message.split("\n", 1)[0] ?? "";
   const line = first.trim() === "" ? "failed with no message" : first.trim();
   return line.length > 500 ? `${line.slice(0, 497)}...` : line;
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

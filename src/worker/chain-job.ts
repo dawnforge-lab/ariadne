@@ -73,6 +73,7 @@ import type { Registry } from "../rules/registry/registry.js";
 import { runRulesLink } from "../rules/rules-link.js";
 import { crawlAllowlistRefusal } from "./crawl-job.js";
 import { enqueueJob, finishJob, jobError, type ClaimedJob, type Tx } from "./jobs.js";
+import { describeError, detailOf } from "../errors.js";
 
 export interface ChainJobDeps {
   db: Db;
@@ -232,7 +233,7 @@ async function recordChainFailure(deps: ChainJobDeps, job: ClaimedJob, link: Lin
         return;
       }
       // A job taken from this runner is settled already, and stays as it is.
-      await finishJob(tx, job.id, "failed", messageOf(error));
+      await finishJob(tx, job.id, "failed", jobError(describeError(error)));
       await recordEvent(tx, {
         tenant: job.tenant,
         crawlId,
@@ -264,7 +265,7 @@ function tenantReason(deps: ChainJobDeps, job: ClaimedJob, link: Link, error: un
   const correlationId = randomUUID();
   deps.log(
     `${deps.logPrefix ?? "api"}: chain ${link} ${correlationId} crawl ${job.crawlId} job ${job.id} — ` +
-      (error instanceof Error ? (error.stack ?? error.message) : String(error)),
+      detailOf(error),
   );
   return `the ${link} link failed with an internal error; detail logged under ${correlationId}`;
 }
@@ -274,8 +275,4 @@ async function scheduleIdOf(tx: Tx, crawlId: string): Promise<string | null> {
   const [row] = await tx.select({ scheduleId: crawls.scheduleId }).from(crawls).where(eq(crawls.id, crawlId));
   if (row === undefined) throw new Error(`chain runner: crawl ${crawlId} vanished under its own row lock`);
   return row.scheduleId;
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

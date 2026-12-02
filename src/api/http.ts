@@ -210,6 +210,7 @@ import { DIFF_THRESHOLD_SPECS } from "./crawl-diff.js";
 import { serveOps } from "../ops/serve.js";
 import { parseTenant, type TenantId } from "../tenant.js";
 import { unknownQueryParameterMessage } from "./errors.js";
+import { detailOf } from "../errors.js";
 import {
   ApiService,
   ServiceError,
@@ -364,7 +365,7 @@ export function createApiServer({ db, config }: CreateApiServerOpts): ApiServer 
       // The handler's own catch covers everything a request can do; reaching
       // here means the response machinery itself failed. Say so loudly rather
       // than leaving the socket open.
-      log(`api: handler rejected outside the request scope — ${stackOf(error)}`);
+      log(`api: handler rejected outside the request scope — ${detailOf(error)}`);
       if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
       else res.destroy();
     });
@@ -1075,7 +1076,7 @@ async function handle(
     // the stack. Nothing about the inside of this process crosses the wire.
     const correlationId = randomUUID();
     log(
-      `api: 500 ${correlationId} ${method} ${url.pathname} — ${stackOf(error)}`,
+      `api: 500 ${correlationId} ${method} ${url.pathname} — ${detailOf(error)}`,
     );
     sendJson(res, 500, { error: "internal error", correlationId });
   }
@@ -1333,7 +1334,7 @@ async function sendCsv(res: ServerResponse, csv: CsvStream, log: (line: string) 
     res.end();
   } catch (error) {
     const correlationId = randomUUID();
-    log(`api: csv export failed mid-stream ${correlationId} ${csv.view} — ${stackOf(error)}`);
+    log(`api: csv export failed mid-stream ${correlationId} ${csv.view} — ${detailOf(error)}`);
     res.destroy();
   }
 }
@@ -1381,11 +1382,6 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-/** The log's view of a thrown value: message and stack, never a response's. */
-function stackOf(error: unknown): string {
-  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
-  return String(error);
-}
 
 /** Bound a caller's own path segment before it is echoed in a 404. */
 function clip(value: string): string {

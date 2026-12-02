@@ -45,11 +45,12 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { jobs } from "../db/schema.js";
 import type { CredentialVault } from "../crawl/credential-vault.js";
-import { assertTenantCap, claimNextJob, finishJob, type ClaimedJob, type JobKind, type JobOutcome } from "./jobs.js";
+import { assertTenantCap, claimNextJob, finishJob, jobError, type ClaimedJob, type JobKind, type JobOutcome } from "./jobs.js";
 import { jobClaimWait, jobDuration, recordPeakRss } from "../ops/metrics.js";
 import { heartbeat, InstanceGoneError } from "./instance.js";
 import { ReaperLoop } from "./reaper-loop.js";
 import { timingWith, type Timing } from "./timing.js";
+import { describeError, detailOf, messageOf } from "../errors.js";
 
 /** `ARIADNE_TENANT_MAX_RUNNING` when it is not set (R9). */
 export const DEFAULT_TENANT_MAX_RUNNING = 1;
@@ -312,8 +313,12 @@ export class JobRunner {
       outcome = signal.aborted ? "abandoned" : "done";
     } catch (caught) {
       outcome = "failed";
-      error = messageOf(caught);
-      this.log(`runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) failed — ${error}`);
+      error = jobError(describeError(caught));
+      // The operator's line: causes and aggregate members, with stacks.
+      this.log(
+        `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) failed — ` +
+          detailOf(caught),
+      );
     }
     // What it cost, by kind and how it ended: the labels are closed enums.
     jobDuration.observe({ kind: job.kind, outcome }, Number(process.hrtime.bigint() - startedAt) / 1e9);
@@ -342,8 +347,4 @@ export class JobRunner {
       );
     }
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
