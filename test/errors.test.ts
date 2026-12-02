@@ -26,6 +26,19 @@ describe("describeError", () => {
     expect(describeError(new Error("x", { cause: { code: 7 } }))).toBe("x ← [object Object]");
     expect(describeError(new TypeError(""))).toBe("TypeError");
   });
+  it("never throws on hostile inputs", () => {
+    const self = new Error("a"); (self as { cause?: unknown }).cause = self;
+    expect(describeError(self)).toBe("a ← (cycle)");
+    const agg = new AggregateError([], "agg"); (agg as { errors: unknown[] }).errors = [agg];
+    expect(describeError(agg)).toBe("agg [(cycle)]");
+    expect(describeError(new Error("x", { cause: "line1\nline2" }))).toBe("x ← line1");
+    expect(describeError(new Error("x", { cause: Object.create(null) }))).toBe("x ← [unprintable object]");
+    expect(describeError(new Error("x", { cause: { toString() { throw new Error("no"); } } }))).toBe("x ← [unprintable object]");
+    const odd = new Error("y"); (odd as { message: unknown }).message = 42;
+    expect(describeError(odd)).toBe("42");
+    const getter = new Error("z"); Object.defineProperty(getter, "cause", { get() { throw new Error("boom"); } });
+    expect(describeError(getter)).toBe("z ← [cause unreadable: boom]");
+  });
   it("messageOf is the message or String()", () => {
     expect(messageOf(new Error("m"))).toBe("m");
     expect(messageOf(42)).toBe("42");
