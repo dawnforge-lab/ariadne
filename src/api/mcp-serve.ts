@@ -23,6 +23,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
+import { parseDbPoolMax } from "../db/pool-budget.js";
+import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { assertHeapCap } from "../runtime/heap-cap.js";
@@ -45,7 +47,9 @@ try {
   // naming the variable, never a server that cannot store credentials (28b).
   const credentialKeys = parseCredentialKeys(process.env);
   const credentialRetentionDays = parseCredentialRetentionDays(process.env);
-  db = createDb(config.databaseUrl);
+  const poolMax = parseDbPoolMax(process.env["ARIADNE_DB_POOL_MAX"]);
+  db = createDb(config.databaseUrl, { poolMax });
+  registerPoolMetrics(db, "all");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
   // to start under such a role rather than run on stale statistics (29f G1).
   await assertCanMaintain(db);

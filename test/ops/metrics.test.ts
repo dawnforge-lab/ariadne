@@ -19,6 +19,7 @@ import { closeDb, createDb, type Db } from "../../src/db/client.js";
 import { runMigrations } from "../../src/db/migrate.js";
 import { crawls } from "../../src/db/schema.js";
 import { closeFetchAgents } from "../../src/crawl/http.js";
+import { registerPoolMetrics, registry } from "../../src/ops/metrics.js";
 import { createApiServer, type ApiServer } from "../../src/api/http.js";
 import { parseTenant } from "../../src/tenant.js";
 import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
@@ -178,5 +179,27 @@ describe("the exposition after a crawl", () => {
     }
     expect(text).not.toContain(TENANT);
     expect(text).not.toContain(crawlId);
+  });
+});
+
+describe("the pool gauges", () => {
+  it("read the main pool at scrape time, labelled by role only; a second registration of a role throws", async () => {
+    const poolDb = createDb(databaseUrl(), { poolMax: 2 });
+    try {
+      registerPoolMetrics(poolDb, "api");
+      expect(() => registerPoolMetrics(poolDb, "api")).toThrow(/api/);
+      const client = await poolDb.$pool.connect();
+      try {
+        const text = await registry.metrics();
+        expect(text).toContain('ariadne_db_pool_total{role="api"} 1');
+        expect(text).toContain('ariadne_db_pool_idle{role="api"} 0');
+        expect(text).toContain('ariadne_db_pool_waiting{role="api"} 0');
+      } finally {
+        client.release();
+      }
+      expect(await registry.metrics()).toContain('ariadne_db_pool_idle{role="api"} 1');
+    } finally {
+      await closeDb(poolDb);
+    }
   });
 });

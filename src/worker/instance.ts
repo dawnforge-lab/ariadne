@@ -59,7 +59,27 @@ export class InstanceGoneError extends Error {
  * that is stopped throws `InstanceGoneError`: its jobs are no longer its own,
  * and carrying on as if they were would be two runners on one crawl.
  */
-export async function heartbeat(db: Db, instanceId: string, runningJobIds: readonly string[]): Promise<string[]> {
+export async function heartbeat(
+  db: Db,
+  instanceId: string,
+  runningJobIds: readonly string[],
+  opts?: { warnAfterMs: number; log: (line: string) => void },
+): Promise<string[]> {
+  const started = performance.now();
+  try {
+    return await beatOn(db.$live, instanceId, runningJobIds);
+  } finally {
+    const took = performance.now() - started;
+    if (opts !== undefined && took > opts.warnAfterMs) {
+      opts.log(
+        `heartbeat: instance ${instanceId} beat took ${Math.round(took)} ms (over ${opts.warnAfterMs} ms, half the liveness window)`,
+      );
+    }
+  }
+}
+
+/** The beat's statements, on the liveness pool (`Db.$live`), never the main one. */
+async function beatOn(db: Db["$live"], instanceId: string, runningJobIds: readonly string[]): Promise<string[]> {
   const beat = await db
     .update(instances)
     .set({ heartbeatAt: sql`now()` })

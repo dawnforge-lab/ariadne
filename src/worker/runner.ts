@@ -189,7 +189,12 @@ export class JobRunner {
     const mine = this.runningJobIds();
     let held: Set<string>;
     try {
-      held = new Set(await heartbeat(this.db, this.opts.instanceId, [...mine, ...extraJobIds]));
+      held = new Set(
+        await heartbeat(this.db, this.opts.instanceId, [...mine, ...extraJobIds], {
+          warnAfterMs: this.timing.deadAfter / 2,
+          log: this.log,
+        }),
+      );
     } catch (error) {
       if (error instanceof InstanceGoneError) this.instanceGone();
       throw error;

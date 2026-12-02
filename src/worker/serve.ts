@@ -18,6 +18,7 @@
  *
  * Optional: `ARIADNE_WORKER_CONCURRENCY` (crawls at once, default 1),
  * `ARIADNE_TENANT_MAX_RUNNING` (the pool's per-tenant cap, default 1),
+ * `ARIADNE_DB_POOL_MAX` (the main database pool size, default 10),
  * `ARIADNE_METRICS_TOKEN`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`.
  *
  * PROCESS TRUST IS NOT HERE, AND MUST NOT BE. The test-only crawl fields that
@@ -34,6 +35,8 @@
  */
 import { closeDb, createDb } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
+import { parseDbPoolMax } from "../db/pool-budget.js";
+import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { parseAllowedDomains } from "../api/config.js";
@@ -50,6 +53,7 @@ interface WorkerEnv {
   httpPort: number;
   concurrency: number;
   maxRunningPerTenant: number;
+  dbPoolMax: number;
   metricsToken: string | null;
   allowedDomains: string[];
   credentialKeys: ReturnType<typeof parseCredentialKeys>;
@@ -97,6 +101,7 @@ function loadWorkerEnv(env: NodeJS.ProcessEnv): WorkerEnv {
     httpPort,
     concurrency: plainPositiveInt("ARIADNE_WORKER_CONCURRENCY", env["ARIADNE_WORKER_CONCURRENCY"], DEFAULT_WORKER_CONCURRENCY),
     maxRunningPerTenant: parseTenantMaxRunning(env["ARIADNE_TENANT_MAX_RUNNING"]),
+    dbPoolMax: parseDbPoolMax(env["ARIADNE_DB_POOL_MAX"]),
     metricsToken: metrics === "" ? null : metrics,
     allowedDomains: parseAllowedDomains(rawDomains),
     // Each names its own variable in its refusal; both read the whole
@@ -114,9 +119,10 @@ try {
   process.exit(1);
 }
 
-const db = createDb(config.databaseUrl);
+const db = createDb(config.databaseUrl, { poolMax: config.dbPoolMax });
 let worker: RunningWorker;
 try {
+  registerPoolMetrics(db, "worker");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
   // to start under such a role rather than judge crawls on stale statistics (29f G1).
   await assertCanMaintain(db);

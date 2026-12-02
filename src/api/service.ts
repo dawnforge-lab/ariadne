@@ -2899,7 +2899,12 @@ export class ApiService {
       void (async () => {
         const runner = this.runner === null ? null : await this.runner.catch(() => null);
         const pinned = [...this.pinnedJobs];
-        if (runner === null) await heartbeat(this.db, instanceId, pinned);
+        if (runner === null) {
+          await heartbeat(this.db, instanceId, pinned, {
+            warnAfterMs: this.timing.deadAfter / 2,
+            log: this.log,
+          });
+        }
         else await runner.beatOnce(pinned);
       })().catch((error: unknown) => {
         this.log(`api: instance ${instanceId} heartbeat failed — ${detailOf(error)}`);

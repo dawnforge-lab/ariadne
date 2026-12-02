@@ -25,6 +25,8 @@
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";
+import { parseDbPoolMax } from "../db/pool-budget.js";
+import { registerPoolMetrics } from "../ops/metrics.js";
 import { describeError } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { ReaperLoop } from "../worker/reaper-loop.js";
@@ -59,7 +61,9 @@ try {
   // answers 404 and is never open (said once at boot, below).
   metricsToken = (process.env["ARIADNE_METRICS_TOKEN"] ?? "").trim() || null;
   assertMetricsTokenDistinct(metricsToken, config.token);
-  db = createDb(config.databaseUrl);
+  const poolMax = parseDbPoolMax(process.env["ARIADNE_DB_POOL_MAX"]);
+  db = createDb(config.databaseUrl, { poolMax });
+  registerPoolMetrics(db, "api");
   // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
   // to start under such a role rather than run on stale statistics (29f G1).
   await assertCanMaintain(db);

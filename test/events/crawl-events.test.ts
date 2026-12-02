@@ -290,7 +290,9 @@ describe("(c) the reaper: worker_lost without a paused beside it, and its requeu
 
   beforeAll(() => {
     singlePool = new pg.Pool({ connectionString: databaseUrl(), max: 1 });
-    single = Object.assign(drizzle(singlePool, { schema }), { $pool: singlePool });
+    const base = Object.assign(drizzle(singlePool, { schema }), { $pool: singlePool });
+    // The one connection is also the liveness pool: the test reads on the session the reaper used.
+    single = Object.assign(base, { $live: base });
   });
 
   afterAll(async () => {
