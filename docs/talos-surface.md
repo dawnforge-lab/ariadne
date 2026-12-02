@@ -3076,10 +3076,13 @@ the column. A pass relaunches at most 3 times; a fourth close timeout, a relaunc
 close of the old browser also times out, or a relaunch whose launch fails stops the
 pass: `crawl_render` fails, `renderPassEvidence` reads `"failed"`, and
 `renderLaunchError` is `"the render browser stopped responding to close and could not
-be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. Pages rendered
-before it stopped keep their rows; the pages it had not reached stay pending for a
-later pass. A pass whose renders all finished but whose browser will not close at the
-end keeps its rows and counts, and fails. Pinned:
+be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. When a pass stops,
+renders already under way finish and keep their own rows first, and no worker starts
+another; pages rendered before it stopped keep their rows, and the pages it had not
+reached stay pending for a later pass. A pass whose renders all finished but whose
+browser will not close at the end keeps its rows and counts, and fails. A browser whose
+close times out is killed (its process is ended), so a stuck browser does not outlive
+the pass. Pinned:
 `test/crawl/render-close-timeout.test.ts`.
 
 ### 4.6 `pages_query` → `{items: PageRow[], nextCursor}`

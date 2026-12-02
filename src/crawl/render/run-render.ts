@@ -94,6 +94,7 @@ import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
 import { crawls } from "../../db/schema.js";
+import { detailOf } from "../../errors.js";
 import {
   completeUrls,
   frontierCounts,
@@ -795,6 +796,16 @@ export async function runRenderPass(
     // time. One at a time rather than a batch: a batch leased and then rendered serially holds
     // its last URL's lease for the whole batch, and a worker that dies loses
     // the whole batch to a lease expiry instead of one URL.
+    //
+    // ONE WORKER FAILING STOPS THE OTHERS LEASING, AND THE PASS WAITS FOR THEM
+    // (29f G5 fix round 1). A render already in flight finishes and writes its
+    // own honest row before the pass records why it stopped, closes the
+    // browser and rejects — never after, on a browser closed under it, as a
+    // failure that is not the page's. Each in-flight render is bounded by its
+    // deadline and the close bound. The first failure is the pass's error; a
+    // different one from another worker is logged, never dropped.
+    const stopped: Array<{ error: unknown }> = [];
+    const log = opts.log ?? ((line: string) => console.error(line));
     const workers = Array.from({ length: profiled.renderConcurrency }, (_, i) => {
       const workerId = `render_${crawlId}_${i}`;
       workerIds.push(workerId);
@@ -805,6 +816,7 @@ export async function runRenderPass(
         renderer,
         leaseSeconds,
         opts.signal ?? null,
+        () => stopped.length > 0,
         () => throttle.checkpoint(),
         (result) => {
           if (result.rendered) rendered += 1;
@@ -813,11 +825,22 @@ export async function runRenderPass(
           requests.fromCache += result.cachedResponses;
           requests.unpacedNetwork += result.unpacedNetworkRequests;
         },
-      );
+      ).catch((error: unknown) => {
+        const first = stopped[0];
+        if (first === undefined) {
+          stopped.push({ error });
+        } else if (error !== first.error) {
+          log(
+            `render pass ${crawlId}: worker ${workerId} also failed after the pass had ` +
+              `stopped on another worker's error: ${detailOf(error)}`,
+          );
+        }
+      });
     });
-    try {
-      await Promise.all(workers);
-    } catch (error) {
+    await Promise.all(workers);
+    const stoppedOn = stopped[0];
+    if (stoppedOn !== undefined) {
+      const error = stoppedOn.error;
       // A BROWSER THAT COULD NOT BE RELAUNCHED (Phase 29f G5) is recorded on
       // the crawl the way a pass that could not launch is: a classified
       // sentence `render.coverage` reads as `failed`, with this pass's
@@ -868,15 +891,29 @@ export async function runRenderPass(
     closeError = { error };
   }
   // A graceful shutdown returns its URLs immediately rather than leaving them
-  // unavailable until the lease deadline passes (frontier module header).
+  // unavailable until the lease deadline passes (frontier module header). A
+  // release that fails joins whatever else failed rather than replacing it.
+  let releaseError: { error: unknown } | null = null;
   if (opts.signal?.aborted === true) {
-    for (const workerId of workerIds) await releaseRenderLeases(db, crawlId, workerId);
+    try {
+      for (const workerId of workerIds) await releaseRenderLeases(db, crawlId, workerId);
+    } catch (error) {
+      releaseError = { error };
+    }
   }
   if (passError !== null) {
-    if (closeError === null) throw passError.error;
+    const after = [closeError, releaseError].flatMap((e) => (e === null ? [] : [e.error]));
+    if (after.length === 0) throw passError.error;
     throw new AggregateError(
-      [passError.error, closeError.error],
-      "runRenderPass: the pass failed and the render browser could not be closed either",
+      [passError.error, ...after],
+      "runRenderPass: the pass failed, and closing the render browser or releasing its leases failed too",
+    );
+  }
+  if (releaseError !== null) {
+    if (closeError === null) throw releaseError.error;
+    throw new AggregateError(
+      [releaseError.error, closeError.error],
+      "runRenderPass: the pass's render leases could not be released and the render browser could not be closed either",
     );
   }
 
@@ -1167,11 +1204,13 @@ async function runWorker(
   renderer: PageRenderer,
   leaseSeconds: number,
   signal: AbortSignal | null,
+  /** Another worker failed: finish the render in hand, lease no more. */
+  stop: () => boolean,
   checkpoint: () => Promise<void>,
   onResult: (result: RenderResult) => void,
 ): Promise<void> {
   for (;;) {
-    if (signal?.aborted === true) return;
+    if (signal?.aborted === true || stop()) return;
 
     const leased = await leaseRenderUrls(
       db,

@@ -2246,7 +2246,10 @@ export class RenderCloseTimeoutError extends Error {
     readonly what: RenderClosable,
     readonly ms: number,
   ) {
-    super(`${CLOSE_TIMEOUT_PREFIX} the browser ${what} did not close within ${ms} ms`);
+    super(
+      `${CLOSE_TIMEOUT_PREFIX} the browser${what === "browser" ? "" : ` ${what}`} did not close ` +
+        `within ${ms} ms`,
+    );
     this.name = "RenderCloseTimeoutError";
   }
 }
@@ -2528,7 +2531,7 @@ export class PageRenderer {
 
   private constructor(
     /** Null only between a relaunch's close and its launch, after a failed relaunch, and after `close`. */
-    private browser: Browser | null,
+    private browser: LaunchedBrowser | null,
     /** `chromium.launch`'s switches, kept so a relaunch starts the same browser. */
     private readonly launchArgs: readonly string[],
     private readonly fence: NetworkFence,
@@ -2636,9 +2639,9 @@ export class PageRenderer {
       "--disable-shared-workers",
       ...browserNetworkSwitches({ origin: options.origin, fencePort: fence.port(), pinned }),
     ];
-    let browser: Browser;
+    let browser: LaunchedBrowser;
     try {
-      browser = await launchBrowser(launchArgs);
+      browser = await launchBrowser(launchArgs, options.log ?? ((line) => console.error(line)));
     } catch (error) {
       await fence.close();
       throw error;
@@ -3214,8 +3217,8 @@ export class PageRenderer {
    * covered by this relaunch; renders that start meanwhile wait for the new
    * browser (`browserReady`). The pooled contexts go with the old browser. The
    * old browser's close is bounded too, and a timeout there throws
-   * `RenderCloseTimeoutError("browser")`: the browser is abandoned rather than
-   * left running beside a new one. The new browser gets the same switches, and
+   * `RenderCloseTimeoutError("browser")` after its process is killed
+   * (`closeBrowser`), rather than leaving it running beside a new one. The new browser gets the same switches, and
    * the gate, the fence and the pinned addresses are kept — a relaunch never
    * resets what a host taught the gate (rule 9).
    *
@@ -3241,17 +3244,48 @@ export class PageRenderer {
   }
 
   private async relaunchOnce(): Promise<void> {
-    if (this.relaunchCount >= RENDER_MAX_RELAUNCHES) throw new RenderRelaunchLimitError();
     await this.drained();
-    // Every render that was in flight on the old browser has ended: a close
-    // timeout any of them hit is covered by this relaunch.
+    // Every render that was in flight on the old browser has ended — and come
+    // back with its own honest result — before anything else happens, the cap
+    // included (fix round 1): a pass stopped by the cap must not leave a render
+    // running on a browser it is about to close. A close timeout any of them
+    // hit is covered by this relaunch.
+    if (this.relaunchCount >= RENDER_MAX_RELAUNCHES) throw new RenderRelaunchLimitError();
     this.needsRelaunch = false;
     this.idle.length = 0;
     const old = this.browser;
     if (old === null) throw new Error("PageRenderer.relaunch: no browser to replace");
     this.browser = null;
-    await this.boundedClose("browser", () => old.close());
-    this.browser = await launchBrowser(this.launchArgs);    this.relaunchCount += 1;
+    await this.closeBrowser(old);
+    this.browser = await launchBrowser(this.launchArgs, this.opts.log);
+    this.relaunchCount += 1;
+  }
+
+  /**
+   * Close a browser, bounded. A close that times out SIGKILLs the browser's
+   * process (its PID was read at launch, `LaunchedBrowser`), so a wedged
+   * Chromium does not outlive the pass in a long-lived worker; the timeout is
+   * still thrown. A process already gone (ESRCH) is what the kill wanted; any
+   * other kill failure joins the timeout.
+   */
+  private async closeBrowser(launched: LaunchedBrowser): Promise<void> {
+    try {
+      await this.boundedClose("browser", () => launched.browser.close());
+    } catch (error) {
+      if (!(error instanceof RenderCloseTimeoutError)) throw error;
+      const killError = killBrowserProcess(launched.pid);
+      if (killError === null) throw error;
+      throw new AggregateError(
+        [error, killError],
+        `${error.message}, and its process ${launched.pid} could not be killed ` +
+          `(${firstLine(killError)})`,
+      );
+    }
+  }
+
+  /** The OS process id of the current browser, or null when there is none (closed, or a relaunch failed). */
+  get browserProcessId(): number | null {
+    return this.browser?.pid ?? null;
   }
 
   /** Wait out a relaunch that is due or under way; throw a failed one. */
@@ -3278,25 +3312,8 @@ export class PageRenderer {
     const ms = faults?.closeTimeoutMs ?? RENDER_CLOSE_TIMEOUT_MS;
     const closing: Promise<void> =
       faults?.hangClose?.(what) === true ? new Promise<void>(() => undefined) : close();
-    let timer: NodeJS.Timeout | undefined;
-    const bound = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), ms);
-    });
-    let outcome: "closed" | "timeout";
-    try {
-      outcome = await Promise.race([closing.then(() => "closed" as const), bound]);
-    } finally {
-      clearTimeout(timer);
-    }
-    if (outcome === "timeout") {
-      closing.catch((error: unknown) =>
-        this.opts.log(
-          `render close: the browser ${what} close that timed out after ${ms} ms then failed: ` +
-            detailOf(error),
-        ),
-      );
-      throw new RenderCloseTimeoutError(what, ms);
-    }
+    const outcome = await settleWithin(closing, ms, what, this.opts.log);
+    if (outcome === "timeout") throw new RenderCloseTimeoutError(what, ms);
   }
 
   /**
@@ -3324,8 +3341,9 @@ export class PageRenderer {
    * the browser it launches is the one closed here; its failure is already
    * the error of the caller that asked for it (every relaunch has one) and is
    * not thrown a second time. The close is bounded: a timeout throws
-   * `RenderCloseTimeoutError("browser")` once the fence is closed. A browser a
-   * failed relaunch abandoned is not closed again.
+   * `RenderCloseTimeoutError("browser")` once the fence is closed, after the
+   * browser's process is killed (`closeBrowser`). A browser a failed relaunch
+   * gave up on was killed there and is not closed again.
    */
   async close(): Promise<void> {
     this.closed = true;
@@ -3336,7 +3354,7 @@ export class PageRenderer {
     const browser = this.browser;
     this.browser = null;
     try {
-      if (browser !== null) await this.boundedClose("browser", () => browser.close());
+      if (browser !== null) await this.closeBrowser(browser);
     } finally {
       await this.fence.close();
     }
@@ -3346,7 +3364,7 @@ export class PageRenderer {
     if (this.browser === null) {
       throw new Error("PageRenderer: no browser to open a context in (closed, or a relaunch failed)");
     }
-    const context = await this.browser.newContext({
+    const context = await this.browser.browser.newContext({
       userAgent: this.opts.userAgent,
       // A desktop viewport, fixed: a responsive site serves a different DOM at
       // a different width, and a render whose word count depended on an
@@ -3459,9 +3477,131 @@ interface CloseOutcome {
   timeout: RenderCloseTimeoutError | null;
 }
 
-/** Launch the render browser with `args` (`PageRenderer.launch` builds them, `relaunch` reuses them). */
-function launchBrowser(args: readonly string[]): Promise<Browser> {
-  return chromium.launch({ headless: true, args: [...args] });
+/** A launched browser and its OS process id, read once at launch so a wedged close can be ended by a kill. */
+interface LaunchedBrowser {
+  browser: Browser;
+  pid: number;
+}
+
+/**
+ * Wait for `closing` at most `ms`. A close that loses the race and fails
+ * later is logged (`detailOf`): the timeout already failed loudly, the late
+ * error is the operator's detail. A close that fails in time throws its error.
+ */
+async function settleWithin(
+  closing: Promise<void>,
+  ms: number,
+  what: RenderClosable,
+  log: (line: string) => void,
+): Promise<"closed" | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+  });
+  let outcome: "closed" | "timeout";
+  try {
+    outcome = await Promise.race([closing.then(() => "closed" as const), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome === "timeout") {
+    closing.catch((error: unknown) =>
+      log(
+        `render close: the browser ${what} close that timed out after ${ms} ms then failed: ` +
+          detailOf(error),
+      ),
+    );
+  }
+  return outcome;
+}
+
+/**
+ * Launch the render browser with `args` (`PageRenderer.launch` builds them,
+ * `relaunch` reuses them) and read its process id. A browser whose process id
+ * cannot be read is a failed launch (no fallback: a browser that could not be
+ * killed if it wedged is not run): it is closed, bounded, and the reason thrown.
+ */
+async function launchBrowser(
+  args: readonly string[],
+  log: (line: string) => void,
+): Promise<LaunchedBrowser> {
+  const browser = await chromium.launch({ headless: true, args: [...args] });
+  try {
+    return { browser, pid: await browserProcessId(browser) };
+  } catch (error) {
+    const failed = new Error(
+      `the render browser launched but its process id could not be read (${firstLine(error)})`,
+      { cause: error },
+    );
+    let outcome: "closed" | "timeout";
+    try {
+      outcome = await settleWithin(browser.close(), RENDER_CLOSE_TIMEOUT_MS, "browser", log);
+    } catch (closeError) {
+      throw new AggregateError(
+        [failed, closeError],
+        `${failed.message} — and the browser could not be closed after it (${firstLine(closeError)})`,
+      );
+    }
+    if (outcome === "timeout") {
+      const timeout = new RenderCloseTimeoutError("browser", RENDER_CLOSE_TIMEOUT_MS);
+      throw new AggregateError([failed, timeout], `${failed.message} — and ${timeout.message}`);
+    }
+    throw failed;
+  }
+}
+
+/**
+ * The browser's own OS process id, from `SystemInfo.getProcessInfo` over a
+ * browser-level CDP session (the one process of type "browser"; a pipe-launched
+ * Playwright `Browser` exposes no process handle). The session is detached
+ * after the read.
+ */
+async function browserProcessId(browser: Browser): Promise<number> {
+  const session = await browser.newBrowserCDPSession();
+  let info: unknown;
+  try {
+    info = await session.send("SystemInfo.getProcessInfo");
+  } catch (error) {
+    try {
+      await session.detach();
+    } catch (detachError) {
+      throw new AggregateError(
+        [error, detachError],
+        `${firstLine(error)} — and the session could not be detached`,
+      );
+    }
+    throw error;
+  }
+  await session.detach();
+  const processes = (info as { processInfo?: unknown } | null)?.processInfo;
+  const browsers = Array.isArray(processes)
+    ? processes.filter(
+        (p): p is { type: string; id?: unknown } =>
+          typeof p === "object" && p !== null && (p as { type?: unknown }).type === "browser",
+      )
+    : [];
+  const id = browsers.length === 1 ? browsers[0]!.id : undefined;
+  if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
+    throw new Error(
+      "SystemInfo.getProcessInfo did not name exactly one browser process with an id: " +
+        JSON.stringify(info).slice(0, 300),
+    );
+  }
+  return id;
+}
+
+/**
+ * SIGKILL a browser process whose close timed out. Null when it is gone —
+ * killed, or already dead (ESRCH) — otherwise why it could not be killed.
+ */
+function killBrowserProcess(pid: number): unknown {
+  try {
+    process.kill(pid, "SIGKILL");
+    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return null;
+    return error;
+  }
 }
 
 /**

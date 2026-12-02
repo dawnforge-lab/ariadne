@@ -118,7 +118,10 @@ it("pins the close bound and the relaunch cap", () => {
   expect(RENDER_MAX_RELAUNCHES).toBe(3);
   const error = new RenderCloseTimeoutError("browser", 10_000);
   expect(error.what).toBe("browser");
-  expect(error.message).toBe("close timeout: the browser browser did not close within 10000 ms");
+  expect(error.message).toBe("close timeout: the browser did not close within 10000 ms");
+  expect(new RenderCloseTimeoutError("page", 200).message).toBe(
+    "close timeout: the browser page did not close within 200 ms",
+  );
   expect(new RenderRelaunchLimitError().message).toBe(
     "the render browser needed more than 3 relaunches after close timeouts",
   );
@@ -305,6 +308,64 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
   );
 
   it(
+    "a pass over the relaunch cap at concurrency 2 writes no row after it rejects",
+    async () => {
+      // Fix round 1, Important 1. Every context close hangs, and every second
+      // render is held 1 s after its traffic is shut, so when the fourth close
+      // timeout reaches the cap the other worker is still rendering on the old
+      // browser. That render must finish and write its honest row BEFORE the
+      // pass rejects — never after, on a closed browser, as a failure that is
+      // not the page's.
+      const paths = Array.from({ length: 10 }, (_, i) => `/spin/${String(i).padStart(2, "0")}`);
+      const crawlId = await newCrawl(paths);
+      let held = 0;
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig(
+          {
+            hangClose: (what) => what === "context",
+            holdAfterShut: async () => {
+              held += 1;
+              if (held % 2 === 0) await new Promise((resolve) => setTimeout(resolve, 1_000));
+            },
+          },
+          { renderConcurrency: 2 },
+        ),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(RenderRelaunchLimitError);
+
+      const snapshot = async () => ({
+        rows: await Promise.all(paths.map((path) => pageRow(crawlId, path))),
+        frontier: await frontierCounts(db, crawlId),
+      });
+      const atRejection = await snapshot();
+      // Longer than the held render plus its close bound: anything still
+      // running when the pass rejected would have written by now.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(await snapshot()).toEqual(atRejection);
+
+      const written = atRejection.rows.filter((row) => row.renderError !== null);
+      expect(written.length).toBeGreaterThanOrEqual(RENDER_MAX_RELAUNCHES + 1);
+      // Every row is one that honestly timed out on its close; none rendered.
+      for (const row of atRejection.rows) {
+        expect([null, CONTEXT_TIMEOUT_TEXT]).toContain(row.renderError);
+        expect(row.rendered).toBe(false);
+      }
+      // The pages it had not reached stay pending, and nothing is left leased.
+      expect(atRejection.frontier.renderPending).toBe(paths.length - written.length);
+      expect(atRejection.frontier.leased).toBe(0);
+      const row = await crawlRow(crawlId);
+      expect(row.renderRelaunches).toBe(RENDER_MAX_RELAUNCHES);
+      expect(row.renderLaunchError).toMatch(/could not be relaunched \(3 relaunches\)/);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
     "two workers hanging at once share one relaunch",
     async () => {
       // Review Focus 3. Both renders are held after their traffic is shut until
@@ -405,7 +466,7 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
 
       expect(error).toBeInstanceOf(RenderCloseTimeoutError);
       expect((error as Error).message).toBe(
-        `close timeout: the browser browser did not close within ${CLOSE_MS} ms`,
+        `close timeout: the browser did not close within ${CLOSE_MS} ms`,
       );
       expect(await pageRow(crawlId, "/static/1")).toEqual({ rendered: true, renderError: null });
       expect(await crawlRow(crawlId)).toEqual({
@@ -413,6 +474,106 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
         renderLaunchError: null,
         renderPassCount: 1,
       });
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+/** Whether a process is still there (`kill(pid, 0)`); a zombie reaped by its parent is not. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+/** Poll until `pid` is gone, failing after `deadlineMs`. */
+async function expectGone(pid: number, deadlineMs = 5_000): Promise<void> {
+  const until = Date.now() + deadlineMs;
+  while (alive(pid)) {
+    if (Date.now() > until) throw new Error(`process ${pid} is still alive ${deadlineMs} ms after its kill`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+describe("a browser whose close times out is killed (fix round 1, Important 2)", () => {
+  let site: Site;
+
+  beforeAll(async () => {
+    site = await startSite();
+  }, 120_000);
+
+  afterAll(async () => {
+    await site.close();
+  });
+
+  function launch(hangClose: RenderTestFaults["hangClose"]) {
+    return PageRenderer.launch({
+      origin: site.base,
+      htmlDir: null,
+      imageDimensions: null,
+      accessibility: false,
+      userAgent: "AriadneBot/0.1 (render kill test)",
+      perHostDelayMs: 0,
+      settleMs: SETTLE_MS,
+      allowPrivate: true,
+      testFaults: { closeTimeoutMs: CLOSE_MS, hangClose },
+    });
+  }
+
+  it(
+    "kills the browser process when the final close times out",
+    async () => {
+      const renderer = await launch((what) => what === "browser");
+      const pid = renderer.browserProcessId!;
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      expect(alive(pid)).toBe(true);
+      expect((await renderer.render(`${site.base}/static/k`)).rendered).toBe(true);
+
+      const error = await renderer.close().then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(RenderCloseTimeoutError);
+      expect((error as RenderCloseTimeoutError).what).toBe("browser");
+      await expectGone(pid);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "kills the old browser process when a relaunch's close times out",
+    async () => {
+      let hangPage = true;
+      const renderer = await launch((what) => {
+        if (what === "page" && hangPage) {
+          hangPage = false;
+          return true;
+        }
+        return what === "browser";
+      });
+      const pid = renderer.browserProcessId!;
+      try {
+        const hung = await renderer.render(`${site.base}/static/r`);
+        expect(hung.error).toBe(PAGE_TIMEOUT_TEXT);
+
+        const error = await renderer.relaunch().then(
+          () => null,
+          (e: unknown) => e,
+        );
+
+        expect(error).toBeInstanceOf(RenderCloseTimeoutError);
+        expect(renderer.relaunchFailed).toBe(true);
+        expect(renderer.browserProcessId).toBeNull();
+        await expectGone(pid);
+      } finally {
+        // Nothing left to close but the fence: the abandoned browser is not closed twice.
+        await renderer.close();
+      }
     },
     TEST_TIMEOUT_MS,
   );
