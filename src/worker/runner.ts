@@ -50,7 +50,7 @@ import { jobClaimWait, jobDuration, recordPeakRss } from "../ops/metrics.js";
 import { heartbeat, InstanceGoneError } from "./instance.js";
 import { ReaperLoop } from "./reaper-loop.js";
 import { timingWith, type Timing } from "./timing.js";
-import { describeError, detailOf, messageOf } from "../errors.js";
+import { describeError, detailOf } from "../errors.js";
 
 /** `ARIADNE_TENANT_MAX_RUNNING` when it is not set (R9). */
 export const DEFAULT_TENANT_MAX_RUNNING = 1;
@@ -157,7 +157,7 @@ export class JobRunner {
       // Liveness: only a live instance's jobs count as held (Ruling R10).
       this.beat = setInterval(() => {
         this.beatOnce().catch((error: unknown) => {
-          this.log(`runner ${this.opts.instanceId}: heartbeat failed — ${messageOf(error)}`);
+          this.log(`runner ${this.opts.instanceId}: heartbeat failed — ${detailOf(error)}`);
         });
       }, this.timing.heartbeat);
       this.beat.unref();
@@ -281,7 +281,7 @@ export class JobRunner {
           ...(this.opts.maxRunningPerTenant === undefined ? {} : { maxRunningPerTenant: this.opts.maxRunningPerTenant }),
         });
       } catch (error) {
-        this.log(`runner ${this.opts.instanceId}: claiming a job failed — ${messageOf(error)}; retrying at the next tick`);
+        this.log(`runner ${this.opts.instanceId}: claiming a job failed — ${detailOf(error)}; retrying at the next tick`);
         return;
       }
       if (job === null) return;
@@ -328,7 +328,7 @@ export class JobRunner {
     } catch (finishError) {
       this.log(
         `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) ended ` +
-          `${outcome} and could not be settled — ${messageOf(finishError)}`,
+          `${outcome} and could not be settled — ${detailOf(finishError)}`,
       );
     }
   }
@@ -343,7 +343,7 @@ export class JobRunner {
     } catch (error) {
       this.log(
         `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} was claimed as the runner stopped ` +
-          `and could not be handed back — ${messageOf(error)}`,
+          `and could not be handed back — ${detailOf(error)}`,
       );
     }
   }

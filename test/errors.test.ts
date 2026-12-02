@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeError, messageOf } from "../src/errors.js";
+import { describeError, detailOf, messageOf } from "../src/errors.js";
 
 describe("describeError", () => {
   it("walks a three-deep cause chain, outermost first", () => {
@@ -42,5 +42,20 @@ describe("describeError", () => {
   it("messageOf is the message or String()", () => {
     expect(messageOf(new Error("m"))).toBe("m");
     expect(messageOf(42)).toBe("42");
+  });
+});
+
+describe("detailOf", () => {
+  it("shows the cause with its stack", () => {
+    expect(detailOf(new Error("outer", { cause: new Error("root") }))).toContain("[cause]: Error: root");
+  });
+
+  it("returns a visible marker, never throws, for a value whose inspect throws", () => {
+    const hostile = {
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        throw new Error("no inspecting me");
+      },
+    };
+    expect(detailOf(hostile)).toBe("[uninspectable object: no inspecting me]");
   });
 });

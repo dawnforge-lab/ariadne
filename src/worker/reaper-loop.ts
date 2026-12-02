@@ -16,7 +16,7 @@ import type { Db } from "../db/client.js";
 import type { CredentialVault } from "../crawl/credential-vault.js";
 import { reapOnce, type ReapSummary } from "./reaper.js";
 import type { Timing } from "./timing.js";
-import { messageOf } from "../errors.js";
+import { detailOf } from "../errors.js";
 
 export interface ReaperLoopOptions {
   vault: CredentialVault;
@@ -82,7 +82,7 @@ export class ReaperLoop {
       })
       .catch((error: unknown) => {
         this.opts.log(
-          `${this.opts.label}: the reaper's tick failed — ${messageOf(error)}; retrying at the next tick`,
+          `${this.opts.label}: the reaper's tick failed — ${detailOf(error)}; retrying at the next tick`,
         );
       })
       .finally(() => {

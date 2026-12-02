@@ -71,7 +71,7 @@ import pg from "pg";
 import type { Db } from "../db/client.js";
 import type { Timing } from "../worker/timing.js";
 import { fireDue, type FireDeps } from "./fire.js";
-import { messageOf } from "../errors.js";
+import { detailOf } from "../errors.js";
 
 /** The advisory lock key every production scheduler contends for. */
 export const SCHEDULER_LOCK = 2_028_004_002;
@@ -199,7 +199,7 @@ export class Scheduler {
     const run = previous
       .then(() => this.tick(now ?? new Date()))
       .catch((error: unknown) => {
-        this.deps.log(`scheduler ${this.instanceId}: a tick failed — ${messageOf(error)}; retrying at the next tick`);
+        this.deps.log(`scheduler ${this.instanceId}: a tick failed — ${detailOf(error)}; retrying at the next tick`);
       })
       .finally(() => {
         if (this.ticking === run) this.ticking = null;
@@ -253,7 +253,7 @@ export class Scheduler {
       }
     } catch (error) {
       this.deps.log(
-        `scheduler ${this.instanceId}: firing the due schedules failed — ${messageOf(error)}; retrying at the next tick`,
+        `scheduler ${this.instanceId}: firing the due schedules failed — ${detailOf(error)}; retrying at the next tick`,
       );
     }
   }
@@ -362,17 +362,17 @@ export class Scheduler {
     if (wasLeading) {
       this.pauseOneTry = true;
       this.deps.log(
-        `scheduler: lost the leader lock — ${messageOf(error)} (instance ${this.instanceId}); it fires ` +
+        `scheduler: lost the leader lock — ${detailOf(error)} (instance ${this.instanceId}); it fires ` +
           "nothing until it leads again, and tries for the lock on a fresh connection after one tick's pause",
       );
     } else {
       this.deps.log(
-        `scheduler ${this.instanceId}: its candidate connection failed — ${messageOf(error)}; a fresh one ` +
+        `scheduler ${this.instanceId}: its candidate connection failed — ${detailOf(error)}; a fresh one ` +
           "tries for the lock at the next tick",
       );
     }
     client.end().catch((endError: unknown) => {
-      this.deps.log(`scheduler ${this.instanceId}: ending the failed connection failed — ${messageOf(endError)}`);
+      this.deps.log(`scheduler ${this.instanceId}: ending the failed connection failed — ${detailOf(endError)}`);
     });
   }
 }

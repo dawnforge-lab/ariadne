@@ -881,7 +881,7 @@ describe("where it runs", () => {
       await sched.tickOnce();
       expect(Date.now() - started).toBeLessThan(5_000);
       expect(sched.isLeader()).toBe(false);
-      expect(lines.some((l) => l.startsWith("scheduler: lost the leader lock — Query read timeout"))).toBe(true);
+      expect(lines.some((l) => l.startsWith("scheduler: lost the leader lock — Error: Query read timeout"))).toBe(true);
 
       // One tick's pause, then a try on a fresh connection: the zombie session still holds the lock.
       await sched.tickOnce();

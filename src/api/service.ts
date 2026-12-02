@@ -260,6 +260,7 @@ import {
   type ExportFormat,
 } from "./csv.js";
 import { ServiceError, clip, unknownKeysMessage } from "./errors.js";
+import { detailOf } from "../errors.js";
 import {
   diffFieldsOf,
   diffRebaseCollisionSql,
@@ -2824,7 +2825,7 @@ export class ApiService {
       // next `instanceId()`.
       this.instanceId().catch((error: unknown) => {
         this.log(
-          `api: the scheduler is not running: registering this instance failed — ${messageOf(error)}; ` +
+          `api: the scheduler is not running: registering this instance failed — ${detailOf(error)}; ` +
             "it starts when a later call registers it",
         );
       });
@@ -2849,7 +2850,7 @@ export class ApiService {
           if (swept > 0) this.log(`api: credential retention sweep removed ${swept} expired row(s)`);
         })
         .catch((error: unknown) => {
-          this.log(`api: the credential retention sweep failed — ${messageOf(error)}; retrying at the next tick`);
+          this.log(`api: the credential retention sweep failed — ${detailOf(error)}; retrying at the next tick`);
         })
         .finally(() => {
           this.sweeping = null;
@@ -2901,7 +2902,7 @@ export class ApiService {
         if (runner === null) await heartbeat(this.db, instanceId, pinned);
         else await runner.beatOnce(pinned);
       })().catch((error: unknown) => {
-        this.log(`api: instance ${instanceId} heartbeat failed — ${messageOf(error)}`);
+        this.log(`api: instance ${instanceId} heartbeat failed — ${detailOf(error)}`);
       });
     }, this.timing.heartbeat);
     this.beat.unref();
@@ -2931,7 +2932,7 @@ export class ApiService {
     this.scheduler = scheduler;
     this.crawlJobRunner()?.catch((error: unknown) => {
       this.log(
-        `api: the in-process runner did not start beside the scheduler — ${messageOf(error)}; crawls the ` +
+        `api: the in-process runner did not start beside the scheduler — ${detailOf(error)}; crawls the ` +
           "scheduler fires stay queued for this instance until a later start or resume builds it",
       );
     });
@@ -7935,7 +7936,7 @@ export class ApiService {
     } catch (error) {
       // Said, not thrown: its client is ended either way, and the session's
       // end releases the lock it held.
-      this.log(`api: the scheduler did not stop cleanly — ${messageOf(error)}`);
+      this.log(`api: the scheduler did not stop cleanly — ${detailOf(error)}`);
     }
     if (this.sweepTimer !== null) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
@@ -7965,7 +7966,7 @@ export class ApiService {
       // bounded and named — the instance reads live until its last beat is
       // `deadAfter` old, and only then is its queued work nobody's.
       this.log(
-        `api: instance ${instanceId} could not be marked stopped — ${messageOf(error)}; its ` +
+        `api: instance ${instanceId} could not be marked stopped — ${detailOf(error)}; its ` +
           `queued crawls read as held until its last heartbeat is ${this.timing.deadAfter} ms old`,
       );
     }

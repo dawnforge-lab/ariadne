@@ -107,5 +107,10 @@ const INSPECT_DEPTH = 5;
  * never reads this (internal causes stay inside the process).
  */
 export function detailOf(error: unknown): string {
-  return inspect(error, { depth: INSPECT_DEPTH });
+  try {
+    return inspect(error, { depth: INSPECT_DEPTH });
+  } catch (inspectError) {
+    // A value that cannot be inspected must not stop the log line or the settle that follows it.
+    return `[uninspectable ${typeof error}: ${describeError(inspectError)}]`;
+  }
 }

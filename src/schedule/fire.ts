@@ -68,7 +68,7 @@ import { crawlAllowlistRefusal } from "../worker/crawl-job.js";
 import { NoCronSlotError, nextSlot } from "./cron.js";
 import type { StoredConfig } from "../crawl/insert-crawl.js";
 import type { ScheduleRow } from "./store.js";
-import { messageOf } from "../errors.js";
+import { describeError } from "../errors.js";
 
 export interface FireDeps {
   vault: CredentialVault;
@@ -129,7 +129,7 @@ export async function fireDue(db: Db, deps: FireDeps, now: Date): Promise<FireSu
     summary[outcome] += 1;
   }
   if (failed.size > 0) {
-    const each = [...failed].map(([id, error]) => `${id}: ${messageOf(error)}`).join("; ");
+    const each = [...failed].map(([id, error]) => `${id}: ${describeError(error)}`).join("; ");
     throw new Error(
       `fireDue: ${failed.size} due schedule(s) could not be fired or skipped, and stay due ` +
         `(${summary.fired} fired, ${summary.skipped} skipped besides) — ${each}`,

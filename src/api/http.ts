@@ -1382,7 +1382,6 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-
 /** Bound a caller's own path segment before it is echoed in a 404. */
 function clip(value: string): string {
   const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, "");

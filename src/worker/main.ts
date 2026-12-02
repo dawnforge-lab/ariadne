@@ -59,7 +59,7 @@ import { registerInstance, stopInstance } from "./instance.js";
 import { assertTenantCap } from "./jobs.js";
 import { JobRunner } from "./runner.js";
 import { timingWith, type Timing } from "./timing.js";
-import { detailOf, messageOf } from "../errors.js";
+import { detailOf } from "../errors.js";
 
 export interface StartWorkerOptions {
   db: Db;
@@ -207,7 +207,7 @@ export async function startWorker(opts: StartWorkerOptions): Promise<RunningWork
       // Still beating while the crawls close (module header).
       const beat = setInterval(() => {
         runner.beatOnce().catch((error: unknown) => {
-          log(`worker ${id}: heartbeat during shutdown failed — ${messageOf(error)}`);
+          log(`worker ${id}: heartbeat during shutdown failed — ${detailOf(error)}`);
         });
       }, timing.heartbeat);
       // Every step runs whatever an earlier one did; the first error is rethrown.
@@ -227,7 +227,7 @@ export async function startWorker(opts: StartWorkerOptions): Promise<RunningWork
       await step(() => closeServer(server));
       await step(() => stopInstance(opts.db, id));
       if (errors.length > 0) {
-        for (const extra of errors.slice(1)) log(`worker ${id}: a further shutdown step failed — ${messageOf(extra)}`);
+        for (const extra of errors.slice(1)) log(`worker ${id}: a further shutdown step failed — ${detailOf(extra)}`);
         throw errors[0];
       }
     })();
