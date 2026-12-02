@@ -16,7 +16,7 @@ export const DEFAULT_TENANT_MAX_API_RUNS = 1;
 
 /**
  * `ARIADNE_DB_POOL_MAX`: the size of a process's main connection pool. Unset is
- * the default, 10; anything set must be a positive whole number written plainly
+ * the default, 14; anything set must be a positive whole number written plainly
  * (`4`, not `04`, ` 4` or `4e0`), or it is refused naming the variable — never
  * read as the default.
  */

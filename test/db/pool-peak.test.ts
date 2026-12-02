@@ -50,6 +50,7 @@ function databaseUrl(): string {
   return url;
 }
 
+/** A 5 ms sampler can miss a short spike, so the pinned maxima are lower bounds and POOL_RESERVE is the slack. */
 /** Run `work`, sampling the main pool's busy clients every 5 ms; answer the highest seen. */
 async function peakOf(db: Db, work: () => Promise<void>): Promise<number> {
   let max = 0;
@@ -121,6 +122,7 @@ describe("peak main-pool clients per run (29f G2)", () => {
     const max = await peakOf(db, async () => {
       await runRulesLink(db, tenant, crawlId, buildRegistry());
     });
+    expect(max, "the sampler saw no busy client: it is reading the wrong pool").toBeGreaterThan(0);
     expect(max).toBeLessThanOrEqual(RULES_RUN_PEAK_CLIENTS);
   }, 180_000);
 
@@ -134,6 +136,7 @@ describe("peak main-pool clients per run (29f G2)", () => {
         where: "crawl_render",
       });
     });
+    expect(max, "the sampler saw no busy client: it is reading the wrong pool").toBeGreaterThan(0);
     expect(max).toBeLessThanOrEqual(RENDER_RUN_PEAK_CLIENTS);
   }, 180_000);
 
@@ -187,7 +190,8 @@ describe("peak main-pool clients per run (29f G2)", () => {
           await new Promise((r) => setTimeout(r, 50));
         }
       });
-      expect(max).toBeLessThanOrEqual(WORKER_JOB_PEAK_CLIENTS);
+      expect(max, "the sampler saw no busy client: it is reading the wrong pool").toBeGreaterThan(0);
+    expect(max).toBeLessThanOrEqual(WORKER_JOB_PEAK_CLIENTS);
     } finally {
       await worker.stop();
       await planner.close();
