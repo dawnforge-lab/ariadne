@@ -63,14 +63,14 @@ export async function heartbeat(
   db: Db,
   instanceId: string,
   runningJobIds: readonly string[],
-  opts?: { warnAfterMs: number; log: (line: string) => void },
+  opts: { warnAfterMs: number; log: (line: string) => void },
 ): Promise<string[]> {
   const started = performance.now();
   try {
     return await beatOn(db.$live, instanceId, runningJobIds);
   } finally {
     const took = performance.now() - started;
-    if (opts !== undefined && took > opts.warnAfterMs) {
+    if (took > opts.warnAfterMs) {
       opts.log(
         `heartbeat: instance ${instanceId} beat took ${Math.round(took)} ms (over ${opts.warnAfterMs} ms, half the liveness window)`,
       );

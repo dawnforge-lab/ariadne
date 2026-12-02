@@ -47,7 +47,7 @@ describe("heartbeat on the liveness pool", () => {
         timer = setTimeout(() => reject(new Error("heartbeat did not complete within 1000 ms")), 1_000);
       });
       try {
-        await Promise.race([heartbeat(db, id, []), timeout]);
+        await Promise.race([heartbeat(db, id, [], { warnAfterMs: 60_000, log: () => undefined }), timeout]);
       } finally {
         clearTimeout(timer);
       }

@@ -22,6 +22,9 @@
  * IT IS A SCHEDULER CANDIDATE (28c, `scheduler: true`): if it holds the leader
  * lock it fires due schedules into the worker pool; the service stops it first
  * when it closes.
+ *
+ * Optional: `ARIADNE_DB_POOL_MAX` (the main database pool size, default 10; the
+ * process opens up to one more connection for its heartbeat).
  */
 import { closeDb, createDb, type Db } from "../db/client.js";
 import { assertCanMaintain } from "../db/maintenance.js";

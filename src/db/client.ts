@@ -21,10 +21,15 @@ export function createDb(databaseUrl: string, opts: { poolMax?: number } = {}): 
   return Object.assign(drizzle(pool, { schema }), { $pool: pool, $live: live });
 }
 
-/** End both pools. One failing does not stop the other ending; the first error is then thrown. */
+/**
+ * End both pools. One failing does not stop the other ending. One failure is
+ * rethrown as it was; both are thrown together as an AggregateError.
+ */
 export async function closeDb(db: Db): Promise<void> {
   const results = await Promise.allSettled([db.$pool.end(), db.$live.$pool.end()]);
-  for (const result of results) {
-    if (result.status === "rejected") throw result.reason;
+  const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason as unknown] : []));
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(errors, "closeDb: both the main and the liveness pool failed to end");
   }
 }

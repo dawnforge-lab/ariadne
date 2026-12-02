@@ -48,4 +48,27 @@ describe("createDb pools", () => {
       await realEnd();
     }
   });
+
+  it("closeDb surfaces both errors when both pools fail to end", async () => {
+    const db = createDb(databaseUrl());
+    const realMain = db.$pool.end.bind(db.$pool);
+    const realLive = db.$live.$pool.end.bind(db.$live.$pool);
+    db.$pool.end = (() => Promise.reject(new Error("main failed"))) as typeof db.$pool.end;
+    db.$live.$pool.end = (() => Promise.reject(new Error("live failed"))) as typeof db.$pool.end;
+    try {
+      const error: unknown = await closeDb(db).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(AggregateError);
+      const messages = (error as AggregateError).errors.map((e: Error) => e.message);
+      expect(messages).toEqual(["main failed", "live failed"]);
+      expect((error as Error).message).toMatch(/both the main and the liveness pool/);
+    } finally {
+      db.$pool.end = realMain;
+      db.$live.$pool.end = realLive;
+      await realMain();
+      await realLive();
+    }
+  });
 });
