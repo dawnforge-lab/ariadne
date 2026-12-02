@@ -20,6 +20,10 @@ unchanged. `crawl_rules` and `crawl_render` gain two refusals, both additive cod
   not count). Sentence: `this tenant already has <n> judgement or render pass(es)
   running (crawl <crawlId>: <kind>), its limit (ARIADNE_TENANT_MAX_API_RUNS); nothing
   was started — ask again when it ends`. The crawl named is always the caller's own.
+  In in-process mode (stdio MCP, and any service built with the in-process crawl runner)
+  a scheduled chain's render or rules link is pinned to that instance, so while it runs
+  it counts toward `ARIADNE_TENANT_MAX_API_RUNS` and can be the crawl a `TENANT_BUSY`
+  refusal names; in workers mode (`api:serve`) those links are unpinned and do not count.
 - **Both carry when to ask again**: HTTP sends `Retry-After: 30` and both transports add
   `retryAfterSeconds: 30` beside `{error, code}`. Nothing is written on either refusal
   (no job row). The order is unchanged otherwise: ownership (404), then the server slot
