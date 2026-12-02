@@ -21,7 +21,9 @@
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
-import { closeDb, createDb } from "../db/client.js";
+import { closeDb, createDb, type Db } from "../db/client.js";
+import { assertCanMaintain } from "../db/maintenance.js";
+import { messageOf } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { assertHeapCap } from "../runtime/heap-cap.js";
 import { loadMcpConfig } from "./config.js";
@@ -29,28 +31,44 @@ import { createMcpServer } from "./mcp.js";
 
 // First (29d): a process not running under its configured V8 heap cap is a boot
 // error naming the flag. It throws to stderr; stdout stays the protocol's.
-const heapCapMb = assertHeapCap();
-const config = loadMcpConfig();
-// Before anything is constructed: a missing or malformed key is a boot error
-// naming the variable, never a server that cannot store credentials (28b).
-const credentialKeys = parseCredentialKeys(process.env);
-const credentialRetentionDays = parseCredentialRetentionDays(process.env);
-const db = createDb(config.databaseUrl);
-const mcp = createMcpServer({
-  db,
-  config: {
-    tenant: config.tenant,
-    allowedDomains: config.allowedDomains,
-    credentialKeys,
-    credentialRetentionDays,
-    // Undefined means each field's own default — `exports/` and `renders/`; see
-    // `ServiceConfig`.
-    ...(config.exportDir === undefined ? {} : { exportDir: config.exportDir }),
-    ...(config.renderDir === undefined ? {} : { renderDir: config.renderDir }),
-  },
-});
+//
+// THE WHOLE BOOT IS ONE TRY (29f): any refusal is one stderr line,
+// `ariadne mcp: cannot start — <message>`, and exit 1.
+let db: Db | undefined;
+let heapCapMb: number;
+let config: ReturnType<typeof loadMcpConfig>;
+let mcp: ReturnType<typeof createMcpServer>;
+try {
+  heapCapMb = assertHeapCap();
+  config = loadMcpConfig();
+  // Before anything is constructed: a missing or malformed key is a boot error
+  // naming the variable, never a server that cannot store credentials (28b).
+  const credentialKeys = parseCredentialKeys(process.env);
+  const credentialRetentionDays = parseCredentialRetentionDays(process.env);
+  db = createDb(config.databaseUrl);
+  // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
+  // to start under such a role rather than run on stale statistics (29f G1).
+  await assertCanMaintain(db);
+  mcp = createMcpServer({
+    db,
+    config: {
+      tenant: config.tenant,
+      allowedDomains: config.allowedDomains,
+      credentialKeys,
+      credentialRetentionDays,
+      // Undefined means each field's own default — `exports/` and `renders/`; see
+      // `ServiceConfig`.
+      ...(config.exportDir === undefined ? {} : { exportDir: config.exportDir }),
+      ...(config.renderDir === undefined ? {} : { renderDir: config.renderDir }),
+    },
+  });
+  await mcp.connect(new StdioServerTransport());
+} catch (error) {
+  console.error(`ariadne mcp: cannot start — ${messageOf(error)}`);
+  if (db !== undefined) await closeDb(db);
+  process.exit(1);
+}
 
-await mcp.connect(new StdioServerTransport());
 console.error(
   `ariadne mcp: serving on stdio for tenant ${config.tenant} — ` +
     `${config.allowedDomains.length} allowed domain(s), heap cap ${heapCapMb} MB`,
@@ -70,6 +88,8 @@ if (config.allowedDomains.length === 0) {
   );
 }
 
+// Narrowed: the catch above exited, so the database is open from here on.
+const openDb: Db = db;
 let shuttingDown = false;
 
 /**
@@ -85,7 +105,7 @@ function shutdown(why: string): void {
   console.error(`ariadne mcp: ${why} — closing (a running crawl is paused (shutdown), not killed)`);
   mcp
     .close()
-    .then(() => closeDb(db))
+    .then(() => closeDb(openDb))
     .then(() => process.exit(0))
     .catch((error: unknown) => {
       console.error(`ariadne mcp: shutdown failed — ${String(error)}`);

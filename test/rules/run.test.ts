@@ -618,7 +618,8 @@ describe("runRules against the database", () => {
       statement
         .replace(/^\s*analyze\s+/i, "")
         .split(",")
-        .map((t) => t.trim().toLowerCase());
+        // The statements quote their identifiers (`sql.identifier`, 29f G1).
+        .map((t) => t.trim().replace(/"/g, "").toLowerCase());
     const issued = analyzeStatements.map(tablesOf);
     const perTable = (table: string) => issued.filter((tables) => tables.includes(table)).length;
 

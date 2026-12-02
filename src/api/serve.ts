@@ -23,7 +23,9 @@
  * lock it fires due schedules into the worker pool; the service stops it first
  * when it closes.
  */
-import { closeDb, createDb } from "../db/client.js";
+import { closeDb, createDb, type Db } from "../db/client.js";
+import { assertCanMaintain } from "../db/maintenance.js";
+import { messageOf } from "../errors.js";
 import { CredentialVault, parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { ReaperLoop } from "../worker/reaper-loop.js";
 import { timingWith } from "../worker/timing.js";
@@ -34,53 +36,75 @@ import { assertHeapCap } from "../runtime/heap-cap.js";
 
 // First: a process not running under its configured V8 heap cap is a boot error
 // naming the flag (29d), before a config is read or anything is constructed.
-const heapCapMb = assertHeapCap();
-const config = loadApiConfig();
-// Before anything is constructed: a missing or malformed key is a boot error
-// naming the variable, never a server that cannot store credentials (28b).
-const credentialKeys = parseCredentialKeys(process.env);
-const credentialRetentionDays = parseCredentialRetentionDays(process.env);
-// `ARIADNE_METRICS_TOKEN` is the bearer `GET /metrics` takes. Unset: the route
-// answers 404 and is never open (said once at boot, below).
-const metricsToken = (process.env["ARIADNE_METRICS_TOKEN"] ?? "").trim() || null;
-assertMetricsTokenDistinct(metricsToken, config.token);
-const db = createDb(config.databaseUrl);
-const api = createApiServer({
-  db,
-  config: {
-    token: config.token,
-    metricsToken,
-    allowedDomains: config.allowedDomains,
-    credentialKeys,
-    credentialRetentionDays,
-    crawlRunner: "workers",
-    // A scheduler candidate (28c): it starts with the instance, below, and
-    // fires into the worker pool.
-    scheduler: true,
-    // Undefined means each field's own default — `exports/` and `renders/`; see
-    // `ServiceConfig`. Unlike `crawlDefaults` these ARE environment knobs, and
-    // safely so: they name where the server keeps its own output, not what it
-    // may do.
-    ...(config.exportDir === undefined ? {} : { exportDir: config.exportDir }),
-    ...(config.renderDir === undefined ? {} : { renderDir: config.renderDir }),
-  },
-});
+//
+// THE WHOLE BOOT IS ONE TRY (29f): any refusal — config, a role that cannot
+// maintain the tables, a failed registration, a port in use — is one line,
+// `ariadne api: cannot start — <message>`, and exit 1, in the worker's form.
+let db: Db | undefined;
+let heapCapMb: number;
+let config: ReturnType<typeof loadApiConfig>;
+let metricsToken: string | null;
+let api: ReturnType<typeof createApiServer>;
+let instanceId: string;
+let reaper: ReaperLoop;
+let bound: { host: string; port: number };
+try {
+  heapCapMb = assertHeapCap();
+  config = loadApiConfig();
+  // Before anything is constructed: a missing or malformed key is a boot error
+  // naming the variable, never a server that cannot store credentials (28b).
+  const credentialKeys = parseCredentialKeys(process.env);
+  const credentialRetentionDays = parseCredentialRetentionDays(process.env);
+  // `ARIADNE_METRICS_TOKEN` is the bearer `GET /metrics` takes. Unset: the route
+  // answers 404 and is never open (said once at boot, below).
+  metricsToken = (process.env["ARIADNE_METRICS_TOKEN"] ?? "").trim() || null;
+  assertMetricsTokenDistinct(metricsToken, config.token);
+  db = createDb(config.databaseUrl);
+  // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
+  // to start under such a role rather than run on stale statistics (29f G1).
+  await assertCanMaintain(db);
+  api = createApiServer({
+    db,
+    config: {
+      token: config.token,
+      metricsToken,
+      allowedDomains: config.allowedDomains,
+      credentialKeys,
+      credentialRetentionDays,
+      crawlRunner: "workers",
+      // A scheduler candidate (28c): it starts with the instance, below, and
+      // fires into the worker pool.
+      scheduler: true,
+      // Undefined means each field's own default — `exports/` and `renders/`; see
+      // `ServiceConfig`. Unlike `crawlDefaults` these ARE environment knobs, and
+      // safely so: they name where the server keeps its own output, not what it
+      // may do.
+      ...(config.exportDir === undefined ? {} : { exportDir: config.exportDir }),
+      ...(config.renderDir === undefined ? {} : { renderDir: config.renderDir }),
+    },
+  });
 
-// Register this process's instance row and start its heartbeat NOW, not on the
-// first render or rules job it happens to run (28b R18: every process
-// heartbeats its instance row). A failed registration is a boot error.
-const instanceId = await api.service.instanceId();
+  // Register this process's instance row and start its heartbeat NOW, not on the
+  // first render or rules job it happens to run (28b R18: every process
+  // heartbeats its instance row). A failed registration is a boot error.
+  instanceId = await api.service.instanceId();
 
-const reaper = new ReaperLoop(db, {
-  vault: new CredentialVault(db, credentialKeys),
-  retentionDays: credentialRetentionDays,
-  timing: timingWith(),
-  label: "api",
-  log: (line) => console.error(line),
-});
-reaper.start();
+  reaper = new ReaperLoop(db, {
+    vault: new CredentialVault(db, credentialKeys),
+    retentionDays: credentialRetentionDays,
+    timing: timingWith(),
+    label: "api",
+    log: (line) => console.error(line),
+  });
+  reaper.start();
 
-const bound = await api.listen(config.port, process.env["ARIADNE_API_HOST"] ?? "127.0.0.1");
+  bound = await api.listen(config.port, process.env["ARIADNE_API_HOST"] ?? "127.0.0.1");
+} catch (error) {
+  console.error(`ariadne api: cannot start — ${messageOf(error)}`);
+  if (db !== undefined) await closeDb(db);
+  process.exit(1);
+}
+
 console.error(`ariadne api: instance ${instanceId}; heap cap ${heapCapMb} MB; crawls run on workers (npm run worker:serve); this process runs a reaper, not crawls`);
 console.error(
   `ariadne api listening on http://${bound.host}:${bound.port} — ` +

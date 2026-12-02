@@ -33,6 +33,8 @@
  * instance stopped, close the database, exit 0 (`RunningWorker.stop`).
  */
 import { closeDb, createDb } from "../db/client.js";
+import { assertCanMaintain } from "../db/maintenance.js";
+import { messageOf } from "../errors.js";
 import { parseCredentialKeys, parseCredentialRetentionDays } from "../crawl/credential-vault.js";
 import { parseAllowedDomains } from "../api/config.js";
 import { parseTenantMaxRunning } from "./runner.js";
@@ -108,13 +110,16 @@ let config: WorkerEnv;
 try {
   config = loadWorkerEnv(process.env);
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`ariadne worker: cannot start — ${messageOf(error)}`);
   process.exit(1);
 }
 
 const db = createDb(config.databaseUrl);
 let worker: RunningWorker;
 try {
+  // PG16 skips a table the role may not VACUUM/ANALYZE with a WARNING: refuse
+  // to start under such a role rather than judge crawls on stale statistics (29f G1).
+  await assertCanMaintain(db);
   worker = await startWorker({
     db,
     credentialKeys: config.credentialKeys,
@@ -128,7 +133,7 @@ try {
     scheduler: true,
   });
 } catch (error) {
-  console.error(`ariadne worker: cannot start — ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`ariadne worker: cannot start — ${messageOf(error)}`);
   await closeDb(db);
   process.exit(1);
 }
