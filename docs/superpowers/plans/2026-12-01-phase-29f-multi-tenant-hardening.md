@@ -400,6 +400,37 @@ describe("describeError", () => {
 
 ---
 
+### Addendum (2026-12-07): Tasks 11–12, after the first gate attempt
+
+The first Task 10 run stopped on its pool-peak clause (commits a956c52, b92a5f1). At 50k the crawl phase held 14 main-pool clients (the whole default pool, 2 waiting) against the pinned 4: the crawl loop keeps up to `maxConcurrency` (16) handlers in flight, each writing through the main pool. 1k render passes read 8, 6 and 4 against the pinned 4, from holders not yet attributed. The owner chose to **bound it in code** (2026-12-07): find the render's extra holders, then cap how many main-pool clients one run may hold, so the boot budget is true by construction. The pinned values stay (crawl/worker job 4, render = `renderConcurrency` 4, rules 2), so the defaults (pool 14, 3 API runs, worker concurrency 1) still add up. Task 10 then runs again in full.
+
+### Task 11: Attribute and remove the render pass's extra pool clients
+
+**Files:** found by the investigation (expected: `src/crawl/render/run-render.ts`, `src/crawl/render/renderer.ts`, `scripts/gate-rules.ts`'s phase boundaries); test `test/db/pool-peak.test.ts` and/or `test/crawl/render-pool.test.ts`.
+
+- [ ] **Step 1: Attribute.** Use superpowers:systematic-debugging. Tag each main-pool checkout with the run and code site that asked for it (drizzle's lazy `QueryPromise` loses caller stacks, so capture the label where the query is built, e.g. `AsyncLocalStorage` set by each render worker / the pass / the gate's phase, read in a `pool.on("acquire")` / wrapped `connect` hook). Reproduce the 1k render peak above 4 (gate-rules `--pool-peaks` against `ariadne_gate29f_smoke`, or a test). State the root cause with evidence: which code holds which clients at the peak — including whether the "render" phase reading is really render work, or another run's tail (the crawl's async writers, the reaper, the scheduler) attributed to the render phase by the gate's phase boundary.
+- [ ] **Step 2: Failing test** that pins the cause: e.g. a render pass whose main pool has exactly `renderConcurrency` clients finishes on a fixture large enough to exhibit the excess (a worker that holds a client while asking for a second stalls or deadlocks there), bounded by a test timeout; or, if the excess was misattribution, a gate/peak test that fails on the wrong attribution.
+- [ ] **Step 3: Fix** so a render pass never holds more than `renderConcurrency` main-pool clients and no render worker asks for a second client while holding one; or fix the attribution if that was the cause.
+- [ ] **Step 4:** the render peak test on the larger fixture reads ≤ `RENDER_RUN_PEAK_CLIENTS` (4) in three runs; `npx tsc --noEmit`; `npm test`.
+- [ ] **Step 5: Commit** — `fix(render): <root cause in plain words> (29f G2)`.
+
+### Task 12: Run lanes — a run holds at most N main-pool clients
+
+**Files:** create `src/db/lanes.ts`; modify the crawl job, render pass and rules run entry points to run on a laned Db; `src/db/pool-budget.ts` (peak constants become the lane counts); `test/db/lanes.test.ts`, `test/db/pool-peak.test.ts`; docs (`docs/deploy.md`, `docs/talos-surface.md`) where the budget is described.
+
+**Interfaces:**
+- `export function withLanes(db: Db, lanes: number, label: string): Db` — a `Db` whose main-pool checkouts (plain queries and transactions) are capped at `lanes` at once, FIFO, delegating to `db.$pool`; `$live` is the same heartbeat pool, untouched. Refuses `lanes` that is not a positive integer.
+- A query that asks for a second lane while its own async chain already holds one (tracked with `AsyncLocalStorage`) throws `<label>: a query asked for a second database connection while this run's same task already holds one` instead of waiting — a hidden double hold must be a loud error, never a silent deadlock (hard rule 7).
+- Lane counts: `CRAWL_DB_LANES = WORKER_JOB_PEAK_CLIENTS = 4`, render `= renderConcurrency` (`RENDER_RUN_PEAK_CLIENTS` 4 at the default), `RULES_DB_LANES = RULES_RUN_PEAK_CLIENTS = 2`. The constants' doc comments say they are now caps by construction, with the measured readings kept as history.
+- Verify how drizzle's node-postgres driver treats the object it is given (e.g. `instanceof pg.Pool` checks for transactions); the laned object must make drizzle take a dedicated client for every transaction, never run `BEGIN` on a shared object. If that cannot be done without patching drizzle, report BLOCKED with what you found.
+
+- [ ] **Step 1: Failing tests** (`test/db/lanes.test.ts`): with `lanes` 2, five concurrent `select pg_sleep(0.2)` queries never hold more than 2 main-pool clients (sampled) and all finish; a transaction holds one lane for its whole length; a query on the outer laned Db inside that transaction's callback throws the double-hold sentence; `lanes` 0 / 1.5 refused; `$live` unaffected (a heartbeat completes while all lanes are held).
+- [ ] **Step 2: Implement** `withLanes`; wire the crawl job (worker and in-process), the render pass and the rules run to run on their laned Db; fix any double-hold the new error surfaces (each is a real bug — list them in the commit message).
+- [ ] **Step 3:** `test/db/pool-peak.test.ts` measures the crawl on a fixture big enough for the window to grow past 4 (or with a lowered `maxConcurrency` floor that still exceeds 4) and asserts ≤ `CRAWL_DB_LANES`; render and rules likewise.
+- [ ] **Step 4:** `npx tsc --noEmit`; `npm test`. Commit — `feat(db): run lanes cap each run's main-pool clients, so the boot budget holds by construction (29f G2)`.
+
+Then **Task 10 runs again in full** (clause 3's pool peaks per phase must read ≤ their lanes; record the crawl's wall time against 29e's so any slowdown from the crawl lanes is visible).
+
 ### Task 10: Gate — tests, 50k gate, the vacuum measurement, the record
 
 **Files:**
