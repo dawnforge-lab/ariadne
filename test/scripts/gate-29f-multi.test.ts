@@ -7,6 +7,7 @@ import {
   assertGate29fDbName,
   decisionVerdict,
   parseMultiArgs,
+  prepareOutDir,
   readJudgement,
 } from "../../scripts/gate-29f-multi.js";
 import { GATE_DERIVED_WAIT_MS } from "../../scripts/gate-derive-checks.js";
@@ -99,6 +100,28 @@ describe("readJudgement", () => {
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("gate-29f-multi refuses an --out that already holds files (final review, minor 5)", () => {
+  it("makes a missing directory and accepts an empty one", () => {
+    const root = mkdtempSync(join(tmpdir(), "gate29f-out-"));
+    try {
+      expect(() => prepareOutDir(join(root, "new", "dir"))).not.toThrow();
+      expect(() => prepareOutDir(join(root, "new", "dir"))).not.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a directory holding an earlier run's step JSON, naming it", () => {
+    const root = mkdtempSync(join(tmpdir(), "gate29f-out-"));
+    try {
+      writeFileSync(join(root, "probe-judge-k3.json"), "{}");
+      expect(() => prepareOutDir(root)).toThrow(`refusing --out '${root}': it already holds 1 file(s)`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

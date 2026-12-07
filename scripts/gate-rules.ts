@@ -104,6 +104,7 @@ import { scopeRefusesSql, scopeVerdict, type CrawlScope } from "../src/crawl/url
 import { plantSwitch, siteFixture, startSiteServer } from "../test/gate/site-server.js";
 import { LOCAL_TENANT } from "../src/tenant.js";
 import { deriveChecks, GATE_CLICK_DEPTH_MS, GATE_LINK_DERIVE_MS, TIMED_DERIVED_KEYS } from "./gate-derive-checks.js";
+import { poolPeakVerdict, type PoolPhaseLimit, type PoolPhasePeak } from "./gate-pool-peaks.js";
 
 /** The gate's three numbers. All are the build plan's, not this script's. */
 const GATE_PAGES = 50_000;
@@ -250,13 +251,13 @@ function stopBeforeRules(): boolean {
 /**
  * `--pool-peaks` (Phase 29f gate): sample the main pool's busy clients
  * (`totalCount - idleCount`) every `POOL_SAMPLE_MS` through the crawl, render
- * and rules phases, and fail the run when a phase's peak exceeds the constant
- * `assertPoolBudget` counts it at (src/db/pool-budget.ts). The constants were
- * measured on an eight-page crawl; this measures them at 50k, where the crawl
- * loop's in-flight window reaches `maxConcurrency`. Opt-in: an unflagged run
- * is the gate every earlier phase ran. Recorded beside the sampled peak, not
- * gated: an exact count of clients checked out (the pool's `acquire` minus
- * `release` events), which a 5 ms sampler can undercount.
+ * and rules phases, count the clients checked out at once from the pool's
+ * `acquire`/`release` events beside it, and fail the run when either peak of a
+ * phase exceeds its lane (src/db/lanes.ts; the counts `assertPoolBudget`
+ * budgets with, src/db/pool-budget.ts). The exact count is gated too because a
+ * 5 ms sampler can miss a short peak. With `--stop-before-rules` the crawl and
+ * render peaks are checked before the run stops. Opt-in: an unflagged run is
+ * the gate every earlier phase ran.
  */
 function poolPeaksOn(): boolean {
   return process.argv.slice(2).includes("--pool-peaks");
@@ -273,21 +274,11 @@ type PoolPhase = "crawl" | "render" | "rules";
  * link), the render at its `renderConcurrency` — the default here, so
  * `RENDER_RUN_PEAK_CLIENTS` — and the rules at `RULES_DB_LANES`.
  */
-const POOL_PHASE_LIMITS: Record<PoolPhase, { limit: number; constant: string }> = {
+const POOL_PHASE_LIMITS: Record<PoolPhase, PoolPhaseLimit> = {
   crawl: { limit: CRAWL_DB_LANES, constant: "CRAWL_DB_LANES" },
   render: { limit: RENDER_RUN_PEAK_CLIENTS, constant: "RENDER_RUN_PEAK_CLIENTS" },
   rules: { limit: RULES_DB_LANES, constant: "RULES_DB_LANES" },
 };
-
-interface PoolPhasePeak {
-  /** Highest `totalCount - idleCount` sampled (the gated number). */
-  sampledPeak: number;
-  /** Highest count of clients checked out, from the pool's events (recorded). */
-  exactPeak: number;
-  /** Highest `waitingCount` sampled: queries queued for a client. */
-  waitingPeak: number;
-  samples: number;
-}
 
 /**
  * The `--pool-peaks` sampler over the main pool. Samples fall into the phase
@@ -1013,6 +1004,22 @@ async function main(): Promise<number> {
   if (poolSampler !== null) {
     console.log(line("pool peaks", `on (--pool-peaks: main pool sampled every ${POOL_SAMPLE_MS} ms)`));
   }
+  /**
+   * `--pool-peaks`: print each phase's main-pool peaks and return one failure
+   * for each peak over its lane, sampled or exact (`poolPeakVerdict`). Empty
+   * without the flag. Called once the run's last phase has ended.
+   */
+  const poolPeakFailures = (ran: readonly PoolPhase[]): string[] => {
+    if (poolSampler === null) return [];
+    const peaks = poolSampler.peaks();
+    const failures: string[] = [];
+    for (const name of ran) {
+      const verdict = poolPeakVerdict(name, peaks[name], POOL_PHASE_LIMITS[name]);
+      console.log(line(`pool ${name}`, verdict.line));
+      failures.push(...verdict.failures);
+    }
+    return failures;
+  };
   const site = reuse === null ? await startSiteServer(pages) : null;
   let siteOpen = site !== null;
   /** The rules run's per-derivation wall times (ms), null until the rules phase ran. */
@@ -1484,6 +1491,13 @@ async function main(): Promise<number> {
 
     reportedCrawlId = crawlId;
     if (stopEarly) {
+      // `--pool-peaks` checks the phases this run had before it stops, so a
+      // stopped run cannot carry a crawl or render peak over its lane unchecked.
+      const peakFailures = poolPeakFailures(renderReport === null ? ["crawl"] : ["crawl", "render"]);
+      if (peakFailures.length > 0) {
+        for (const failure of peakFailures) fail(failure);
+        return 1;
+      }
       console.log("");
       console.log(line("crawl id", crawlId));
       console.log(
@@ -1696,30 +1710,8 @@ async function main(): Promise<number> {
     if (missing.length > 0) failures.push(`metric rules that never ran: ${missing.join(", ")}`);
 
     failures.push(...derive.failures);
-    if (poolSampler !== null) {
-      // Only the phases this process ran: a rules-only run has no crawl or render peak.
-      const ran: PoolPhase[] = renderReport === null ? ["rules"] : ["crawl", "render", "rules"];
-      const peaks = poolSampler.peaks();
-      for (const name of ran) {
-        const peak = peaks[name];
-        const { limit, constant } = POOL_PHASE_LIMITS[name];
-        console.log(
-          line(
-            `pool ${name}`,
-            `sampled peak ${peak.sampledPeak} (limit ${constant} = ${limit}), exact ${peak.exactPeak}, ` +
-              `waiting ${peak.waitingPeak}, ${peak.samples.toLocaleString()} samples`,
-          ),
-        );
-        if (peak.sampledPeak > limit) {
-          failures.push(`the ${name} phase held ${peak.sampledPeak} main-pool clients, over ${constant} (${limit})`);
-        }
-        if (peak.exactPeak > limit) {
-          warnings.push(
-            `the ${name} phase checked out ${peak.exactPeak} main-pool clients at once (pool events), over ${constant} (${limit})`,
-          );
-        }
-      }
-    }
+    // Only the phases this process ran: a rules-only run has no crawl or render peak.
+    failures.push(...poolPeakFailures(renderReport === null ? ["rules"] : ["crawl", "render", "rules"]));
     for (const warning of warnings) console.warn(`WARN: ${warning}`);
 
     if (failures.length > 0) {

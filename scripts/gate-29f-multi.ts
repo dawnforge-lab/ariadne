@@ -38,11 +38,12 @@
  * drops only the copies it created in this process, and leaves `--db` in place
  * for the owner. A judgement step whose child fails records the failure and
  * stops the run (no step is skipped silently); only step 4 records exit
- * statuses as data, because the decision rule reads them.
+ * statuses as data, because the decision rule reads them. It refuses an `--out`
+ * that already holds files, so no earlier run's step JSON is read as this run's.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -255,11 +256,27 @@ async function pagesSize(base: URL, database: string): Promise<PagesSize> {
   }
 }
 
+/**
+ * Make `--out`, refusing one that already holds files: each step's JSON is read
+ * back by name, so a file left by an earlier run could be read as this run's
+ * numbers if its step failed before writing.
+ */
+export function prepareOutDir(out: string): void {
+  mkdirSync(out, { recursive: true });
+  const present = readdirSync(out);
+  if (present.length > 0) {
+    throw new Error(
+      `gate-29f-multi: refusing --out '${out}': it already holds ${present.length} file(s), ` +
+        "and an earlier run's step JSON could be read as this run's; give a new or empty directory",
+    );
+  }
+}
+
 async function main(): Promise<number> {
   const args = parseMultiArgs(process.argv.slice(2));
   const smoke = args.maxBig !== MAX_BIG || args.bigPages !== BIG_PAGES;
   const base = serverUrl();
-  mkdirSync(args.out, { recursive: true });
+  prepareOutDir(args.out);
   const jsonl = join(args.out, "multi.jsonl");
   writeFileSync(jsonl, "");
   const record = (line: Record<string, unknown>): void => {
