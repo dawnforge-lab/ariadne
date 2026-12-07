@@ -5,7 +5,8 @@ Date: 2026-12-07. Spec: `docs/superpowers/specs/2026-12-01-phase-29f-multi-tenan
 (Tasks 1–10, and the 2026-12-07 addendum, Tasks 11–12). Branch `worktree-phase-29f`, built on
 `4d8b0da` (main after PR #37).
 
-Code under test: `26d71f0`. Every run in §1–§4 used it.
+Code under test: `26d71f0`. Every run in §1–§4 used it. The final review's fixes came after
+the gate and were not re-gated (controller ruling); §10 lists them and what was run on them.
 
 **Verdict: all four clauses pass, on the second attempt.** The first attempt (2026-12-02, on
 `b92a5f1`) failed clause 3's pool-peak check (§5). The owner chose to bound each run's pool use in
@@ -65,8 +66,11 @@ scripts/gate-rules.ts --pool-peaks` on a fresh `ariadne_gate29f_run2` (crawl
 Phase split of the rules run: page rules 35.2 s, foreground derivations 5.9 s, query rules 315.7 s
 (the wait 0.0 s), metric rules 22.9 s.
 
-**Main-pool peaks per phase** (sampled every 5 ms as `totalCount - idleCount`, which the gate
-checks; exact from the pool's acquire/release events, recorded):
+**Main-pool peaks per phase** (sampled every 5 ms as `totalCount - idleCount`; exact from the
+pool's acquire/release events, which cannot miss a peak). Since `fd3439c` (§10) the gate fails
+when **either** peak of a phase is over its lane. This run was read under the earlier rule,
+which failed on the sampled peak only and warned on the exact one; every reading below is within
+its lane, so it passes the stricter rule as well.
 
 | Phase | Sampled | Exact | Waiting | Lane | Verdict |
 |---|---|---|---|---|---|
@@ -82,22 +86,34 @@ The render's sampled 4 against an exact 3 is a client counted while it was still
 The plan asks for this so that any slowdown from the 4 crawl lanes is visible.
 
 - `docs/gates/phase-29e.md` does not record the crawl's wall time; its §3 and §3.1 tables give
-  only RSS, wait and rules times. The figures below come from those two runs' own logs (the
-  same runs: the RSS, vacuum and rules lines match the record), copied to this gate's evidence
-  (`task-10-rerun-evidence/29e-reference/`):
+  only RSS, wait and rules times. The 29e figures below come from those runs' own gate-rules
+  logs, which the 29e gate session wrote to its scratchpad (`29e-gate.log`, `29e-gate2.log`,
+  `29e-base.log` and their `.json`, 2026-11-29/30 and 2026-11-28). They are copied unchanged to
+  this gate's evidence (`task-10-rerun-evidence/29e-reference/`). They are the recorded runs:
+  their RSS, vacuum and rules lines match 29e §3 and §3.1, and the base log's crawl id is the one
+  29e §4 names.
   - 29e §3 (`crawl_a97cd607-…`): crawl **591.2 s**, 84.6 pages/s;
-  - 29e §3.1: crawl **590.6 s**, 84.7 pages/s;
+  - 29e §3.1 (`crawl_a16884bc-…`): crawl **590.6 s**, 84.7 pages/s;
   - 29e's template base crawl (`--stop-before-rules`, `crawl_e12ff01a-…`): 646.9 s, 77.3 pages/s.
 - 29f with lanes: the gate **636.9 s**; the three 50k crawls of §4: 606.6, 638.4 and 644.9 s (into
   a `pages` table already holding 2k, 52k and 102k rows).
 - 29f without lanes (first attempt, §5): 600.6 s.
 
-**Reading:** gate against gate, the crawl is **46 s (7.8 %) slower** than 29e's two gate runs,
-and 36 s (6.0 %) slower than this phase's own run without lanes. That is the visible cost of
-capping the crawl at 4 main-pool clients (the window of 16 handlers now queues for the 4 lanes).
-It is within the spread one 29e crawl already showed on this machine (646.9 s), so these runs
-cannot separate a lane cost under about 8 % from noise. At 1k pages Task 12 measured 14.5 s
-without lanes and 14.7 / 15.0 s with them.
+**The measured cost of the crawl lanes: about 6 % slower, consistently.**
+- The four 50k crawls with lanes average **631.7 s** (636.9, 606.6, 638.4, 644.9).
+- The three gate crawls without lanes average **594.1 s** (600.6, 591.2, 590.6).
+- That is **37.6 s, 6.3 % slower**. Every lane run is slower than every one of those three.
+- Gate against gate, the crawl is 46 s (7.8 %) slower than 29e's two gate runs, and 36 s (6.0 %)
+  slower than this phase's own run without lanes.
+
+The cause is the cap itself: the crawl's window of 16 handlers now queues for 4 main-pool
+clients.
+
+One run without lanes was slower than these: 29e's base crawl took 646.9 s. It was a
+`--stop-before-rules` crawl, the only one of its kind among the no-lane runs. Counting it, the
+no-lane mean is 607.3 s and the cost reads 4.0 %.
+
+At 1k pages Task 12 measured 14.5 s without lanes and 14.7 / 15.0 s with them.
 
 ## 4. Clause 4: the G3 multi-crawl measurement — DECISION RULE MET
 
@@ -202,7 +218,8 @@ effect was waiting inside a process, not errors.
 - Every log line for a thrown failure prints `detailOf` (the plan's Interfaces clause wins over its Files list).
 - `detailOf` returns a visible marker, never a throw, for a value whose inspect throws.
 - Cannot-start lines use `describeError` (one line, cause kept) instead of `messageOf`.
-- Each process opens up to `ARIADNE_DB_POOL_MAX` + 1 connections (the heartbeat's own pool); `closeDb` raises an `AggregateError` when both pools fail; heartbeat options are required.
+- Each process opens a heartbeat connection beside its main pool (Task 5's ruling: `ARIADNE_DB_POOL_MAX` + 1); `closeDb` raises an `AggregateError` when both pools fail; heartbeat options are required.
+- The docs count +2 connections for an API or worker process, not +1: the heartbeat's pool and the scheduler's session. A stdio MCP process opens +1 (final review ruling).
 - Pass-running test files set `SUITE_TENANT_API_RUNS=1000`, and a guard test fails a file that runs passes without it.
 - A browser whose close times out is killed by PID, read at launch over CDP (`SystemInfo.getProcessInfo`); failing to read the PID is a launch error.
 - `render_relaunches` is written with `render_launch_error`; the `crawl_render` answer carries no relaunch count (`render.coverage` does); a launch that fails at relaunch k reports k − 1.
@@ -217,8 +234,11 @@ effect was waiting inside a process, not errors.
 
 ## 8. Upgrade note
 
-- **The default pool is 14** (`ARIADNE_DB_POOL_MAX`). Each API or worker process opens up to that
-  many main-pool connections plus 1 for the heartbeat; size Postgres `max_connections` for it.
+- **The default pool went from 10 to 14** (`ARIADNE_DB_POOL_MAX`). An API or worker process now
+  opens up to `ARIADNE_DB_POOL_MAX` + 2 connections: the main pool, the heartbeat's own connection
+  (new in 29f) and the scheduler's session (`docs/deploy.md`). At the defaults that is 16 where it
+  was 11, so expect **+5 connections per API or worker process**. A stdio MCP process opens
+  `ARIADNE_DB_POOL_MAX` + 1, which is 15 where it was 10. Size Postgres `max_connections` for the sum.
 - **The boot budget is now enforced.** An API or worker refuses to start when
   `setting × 4 + 2 > ARIADNE_DB_POOL_MAX`. A worker at `ARIADNE_WORKER_CONCURRENCY` 4 or more, or an
   API at `ARIADNE_API_MAX_RUNS` 4 or more, no longer boots under the default pool: set
@@ -244,9 +264,33 @@ The deploy-facing text is in `docs/deploy.md` ("Upgrading to 29f").
   - five long cause links can still overflow `jobError`'s 500-character cap (`detailOf` in logs keeps all);
   - a PID that arrives after the read timeout is discarded (documented as "cannot be killed");
   - per-schedule descriptions in `fire.ts` are clipped;
-  - image lookups past the 2,000-URL cap read as `noDimensions`, indistinguishable from "no stored size";
+  - image lookups past the 2,000-URL cap are stored as `noDimensions`, the same as "no stored size". Since `8b9bf54` (§10) the render's log says once that the cap was reached, but there is no stored count yet; one could be added at the next schema change;
   - `RenderTraffic.requested`/`served` (29b) hold every requested image URL, uncapped (rule 6 follow-up);
   - code inside a run that reaches the process Db by another handle would take a client outside the lanes (none does today);
   - `LanedPool` relies on drizzle 0.45's `constructor.name.includes("Pool")` test; an upgrade that drops it fails loudly.
 - **Gate databases** are kept until the owner says otherwise: `ariadne_gate29f_base`,
   `ariadne_gate29f_smoke`, `ariadne_gate29f_run2`, `ariadne_gate29f_multi`.
+
+## 10. Final-review fixes (after the gate)
+
+The final review of `2992174..b3ae74b` judged the branch "With fixes". The fixes are below. The
+controller ruled not to re-run the 50k gate or the multi-crawl script for them: the pass rule only
+got stricter, and the re-run's exact peaks (4 / 3 / 2) already sit within the lanes. `npx tsc
+--noEmit` and the full `npm test` ran once on `c514d46` plus this record: clean, and 234 files, 5,719 tests passed, exit 0, 873 s.
+
+- `fd3439c`, gate tooling:
+  - `gate-rules --pool-peaks` fails when either the sampled or the exact peak is over the lane;
+    the exact peak only warned before;
+  - with `--stop-before-rules`, the crawl and render peaks are checked before the run returns
+    (checked rather than refused);
+  - `gate-29f-multi` refuses an `--out` that already holds files.
+  - A 1,000-page `--pool-peaks --stop-before-rules` smoke on a scratch database read crawl 4/4/0
+    and render 4/4/0 and exited 0. The scratch database was dropped.
+- `2530b1d`: a render pass that relaunched and then failed for another reason writes its
+  `render_relaunches`. A failure of that write joins the pass's `AggregateError`.
+- `8b9bf54`: a render whose image lookups reach the 2,000-URL cap logs one warning. The warning
+  names the cap and carries no URL, host or tenant.
+- `c514d46`: `WORKER_JOB_PEAK_CLIENTS` is now `Math.max(CRAWL_DB_LANES, RENDER_RUN_PEAK_CLIENTS,
+  RULES_DB_LANES)`, so the worker's boot budget follows the lanes. The value is unchanged (4).
+- This record: the crawl-lane cost (§3.1), the pool-peak rule (§3), the connection count in the
+  upgrade note (§8) and the +2 ruling (§7).
