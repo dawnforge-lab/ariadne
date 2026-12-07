@@ -4,8 +4,10 @@
  * Real Chromium against a real `node:http` fixture server and the dev
  * Postgres, as test/crawl/renderer.test.ts does — no stub browser. What is
  * injected is only the hang itself (`RenderTestFaults.hangClose`: that close
- * never settles) and a short close bound (`closeTimeoutMs`), so a close that
- * would take `RENDER_CLOSE_TIMEOUT_MS` in production takes 200 ms here.
+ * never settles) and a short close bound (`closeTimeoutMs`), so a HUNG close
+ * that would take `RENDER_CLOSE_TIMEOUT_MS` in production takes 200 ms here.
+ * Every real close keeps the production bound, so a slow machine never turns
+ * one into a close timeout the test did not inject.
  *
  * A CONTEXT close happens in a render only when the page's context is
  * discarded — a page whose render deadline ran out (`/spin/*`: a script that
@@ -858,6 +860,56 @@ describe("a browser whose close times out is killed (fix round 1, Important 2)",
         // Nothing left to close but the fence: the abandoned browser is not closed twice.
         await renderer.close();
       }
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+describe("the injected close bound ends only an injected hang (29f finish)", () => {
+  // A full `npm test` on a loaded machine failed "a pass over the relaunch cap
+  // at concurrency 2" with `RenderCloseTimeoutError("browser")`: the shortened
+  // test bound also bounded every REAL close, and a relaunch's real
+  // `browser.close()` that took 202–353 ms under load timed out — an honest
+  // failed relaunch, but one the test had made, not one it injected. A bound
+  // of 1 ms makes that deterministic: no real page or browser close finishes
+  // in 1 ms, so every one of them would time out if the bound reached it.
+  let site: Site;
+
+  beforeAll(async () => {
+    site = await startSite();
+  }, 120_000);
+
+  afterAll(async () => {
+    await site.close();
+  });
+
+  it(
+    "a real page and browser close are bounded by RENDER_CLOSE_TIMEOUT_MS, never by closeTimeoutMs",
+    async () => {
+      const closes: string[] = [];
+      const renderer = await PageRenderer.launch({
+        origin: site.base,
+        htmlDir: null,
+        imageDimensions: null,
+        accessibility: false,
+        userAgent: "AriadneBot/0.1 (render close bound test)",
+        perHostDelayMs: 0,
+        settleMs: SETTLE_MS,
+        allowPrivate: true,
+        testFaults: {
+          closeTimeoutMs: 1,
+          hangClose: (what) => {
+            closes.push(what);
+            return false;
+          },
+        },
+      });
+      const result = await renderer.render(`${site.base}/static/real-close`);
+      expect(result.error).toBeNull();
+      expect(result.rendered).toBe(true);
+      await renderer.close();
+      // Both real closes ran, and neither was cut off by the 1 ms bound.
+      expect(closes).toEqual(["page", "browser"]);
     },
     TEST_TIMEOUT_MS,
   );

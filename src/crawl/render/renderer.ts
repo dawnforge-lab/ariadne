@@ -2268,7 +2268,14 @@ export interface RenderTestFaults {
    * with the browser at the relaunch.
    */
   hangClose?: (what: RenderClosable) => boolean;
-  /** Replaces `RENDER_CLOSE_TIMEOUT_MS` (Phase 29f G5). Read on every close. */
+  /**
+   * Replaces `RENDER_CLOSE_TIMEOUT_MS` for a close `hangClose` hung, and for
+   * nothing else (Phase 29f G5). A real close keeps the production bound: a
+   * shortened bound on it makes a slow-but-working close on a loaded machine
+   * a close timeout the test never injected (a relaunch's real
+   * `browser.close()` took 202–353 ms under a full suite against a 200 ms
+   * bound, and failed the relaunch). Read on every close.
+   */
   closeTimeoutMs?: number;
   /**
    * Asked as each launch reads the browser's process id (29f final review).
@@ -3422,9 +3429,11 @@ export class PageRenderer {
    */
   private async boundedClose(what: RenderClosable, close: () => Promise<void>): Promise<void> {
     const faults = this.opts.testFaults;
-    const ms = faults?.closeTimeoutMs ?? RENDER_CLOSE_TIMEOUT_MS;
-    const closing: Promise<void> =
-      faults?.hangClose?.(what) === true ? new Promise<void>(() => undefined) : close();
+    const hung = faults?.hangClose?.(what) === true;
+    // A real close always gets the production bound; `closeTimeoutMs` ends only
+    // a hang the test injected (see `RenderTestFaults.closeTimeoutMs`).
+    const ms = hung ? (faults?.closeTimeoutMs ?? RENDER_CLOSE_TIMEOUT_MS) : RENDER_CLOSE_TIMEOUT_MS;
+    const closing: Promise<void> = hung ? new Promise<void>(() => undefined) : close();
     const outcome = await settleWithin(closing, ms, what, this.opts.log);
     if (outcome === "timeout") throw new RenderCloseTimeoutError(what, ms);
   }
