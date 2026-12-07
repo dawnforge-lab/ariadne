@@ -89,6 +89,20 @@ export function reapAndReport(dir: string): void {
  * the missing directory. `procRoot` is a test seam; the suite passes nothing.
  */
 export function assertNoStrayServe(procRoot = "/proc"): void {
+  const stray = strayServePids(procRoot);
+  if (stray.length > 0) {
+    throw new Error(`${SERVE_PATTERN} still alive after the suite: ${stray.map((pid) => `${pid} [${commandOf(pid)}]`).join("; ")}`);
+  }
+}
+
+/**
+ * The pids `assertNoStrayServe` would name: live node processes of this
+ * checkout running `src/worker/serve.ts`. Exported so a test can ask about ONE
+ * pid of its own mid-run, when another file's real worker may legitimately be
+ * alive (29f finish: CI ran the "merely mentions" test beside such a file).
+ * Throws, as the guard does, on a platform with no procfs.
+ */
+export function strayServePids(procRoot = "/proc"): number[] {
   if (!existsSync(`${procRoot}/self`)) {
     throw new Error(
       `assertNoStrayServe: ${procRoot}/self does not exist, so this platform has no procfs and the ` +
@@ -100,11 +114,11 @@ export function assertNoStrayServe(procRoot = "/proc"): void {
     out = execFileSync("pgrep", ["-f", SERVE_PATTERN], { encoding: "utf8" });
   } catch (err) {
     // pgrep exits 1 when nothing matches; any other failure is a real error.
-    if ((err as { status?: number }).status === 1) return;
+    if ((err as { status?: number }).status === 1) return [];
     throw err;
   }
   const here = process.cwd();
-  const stray = out
+  return out
     .split("\n")
     .filter((l) => l !== "")
     .map(Number)
@@ -126,9 +140,6 @@ export function assertNoStrayServe(procRoot = "/proc"): void {
         throw err;
       }
     });
-  if (stray.length > 0) {
-    throw new Error(`${SERVE_PATTERN} still alive after the suite: ${stray.map((pid) => `${pid} [${commandOf(pid)}]`).join("; ")}`);
-  }
 }
 
 export default function setup(): () => void {

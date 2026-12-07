@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { assertNoStrayServe, reapAndReport, reapChildren, registerTestChild } from "./child-reaper.js";
+import { assertNoStrayServe, reapAndReport, reapChildren, registerTestChild, strayServePids } from "./child-reaper.js";
 
 // A PRIVATE pid dir: reaping the suite's shared one would SIGKILL other files' children.
 let dir: string;
@@ -95,7 +95,10 @@ describe("child reaper", () => {
         if (Date.now() > deadline) throw new Error(`pid ${pid} never showed the serve.ts mention in its cmdline`);
         await new Promise((r) => setTimeout(r, 25));
       }
-      expect(() => assertNoStrayServe()).not.toThrow();
+      // Asked about this shell only: another test file's real worker may be
+      // alive beside this one, and the guard rightly counts it (the guard as a
+      // whole runs after the suite, when none should be).
+      expect(strayServePids()).not.toContain(pid);
     } finally {
       shell.kill("SIGKILL");
       await waitDead(pid);
