@@ -158,8 +158,10 @@ function launch(
   imageDimensions: ImageDimensionLookup,
   holdAfterShut?: () => Promise<void>,
   timing: { settleMs: number; deadlineMs: number } = { settleMs: SETTLE_MS, deadlineMs: DEADLINE_MS },
+  log?: (line: string) => void,
 ) {
   return PageRenderer.launch({
+    ...(log === undefined ? {} : { log }),
     origin: site.base,
     htmlDir: null,
     imageDimensions,
@@ -392,10 +394,20 @@ describe("a render pass's main-pool clients (29f G2)", () => {
         return found;
       };
       // Long enough for every flood request to settle before the page is measured.
-      const renderer = await launch(site, lookup, undefined, { settleMs: 3_000, deadlineMs: 20_000 });
+      const logged: string[] = [];
+      const renderer = await launch(site, lookup, undefined, { settleMs: 3_000, deadlineMs: 20_000 }, (line) =>
+        logged.push(line),
+      );
       try {
         const result = await renderer.render(`${site.base}/cap`);
         expect(result.error).toBeNull();
+        // Reaching the cap is said once for the render, with the cap and no URL (29f final review).
+        const capLines = logged.filter((line) => line.startsWith("render image lookup:"));
+        expect(capLines).toEqual([
+          `render image lookup: a render asked for more than ${IMAGE_LOOKUP_MAX_URLS_PER_RENDER} distinct image URLs ` +
+            "(IMAGE_LOOKUP_MAX_URLS_PER_RENDER); the rest are not looked up, and their <img> count as noDimensions",
+        ]);
+        expect(capLines[0]).not.toContain(site.base);
         expect(asked.size).toBe(IMAGE_LOOKUP_MAX_URLS_PER_RENDER);
         expect([...asked].some((url) => url.includes("/late-"))).toBe(false);
         // Never guessed, never dropped: each late <img> is in the evidence as size-unknown.

@@ -1198,8 +1198,10 @@ class RenderTraffic {
     private readonly credentials: CredentialTarget | null,
     /** Stored image sizes (Phase 29b); null: no stand-ins, every image aborted. */
     imageDimensions: ImageDimensionLookup | null,
+    /** The renderer's log: where a render reaching its image-lookup cap is said (once). */
+    log: (line: string) => void,
   ) {
-    this.imageLookup = imageDimensions === null ? null : perRenderLookup(imageDimensions);
+    this.imageLookup = imageDimensions === null ? null : perRenderLookup(imageDimensions, log);
     this.broken = new Promise<never>((_, reject) => {
       this.breakWith = reject;
     });
@@ -2878,6 +2880,7 @@ export class PageRenderer {
         this.opts.testFaults,
         this.opts.credentials,
         this.opts.imageDimensions,
+        this.opts.log,
       );
       await traffic.start();
     } catch (error) {

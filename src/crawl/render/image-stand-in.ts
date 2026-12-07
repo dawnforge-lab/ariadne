@@ -106,7 +106,8 @@ export const IMAGE_LOOKUP_MAX_BATCH = 500;
  * any real page's image requests. A URL past it is never looked up: its
  * request takes the path of an image with no known size (aborted, never
  * guessed), so an `<img>` it belongs to is counted `noDimensions` in the
- * page's image evidence.
+ * page's image evidence. A render that reaches the cap says so once in the
+ * renderer's log (`perRenderLookup`).
  */
 export const IMAGE_LOOKUP_MAX_URLS_PER_RENDER = 2_000;
 
@@ -157,8 +158,10 @@ interface QueuedLookup {
  * next call (at most `IMAGE_LOOKUP_MAX_BATCH`). At most `maxUrls`
  * (`IMAGE_LOOKUP_MAX_URLS_PER_RENDER`) distinct URLs are looked up; one past
  * it is answered as having no stored size without a query, so what this
- * remembers is bounded whatever the page asks for (rule 6). Built per render
- * and dropped with it.
+ * remembers is bounded whatever the page asks for (rule 6). The first time a
+ * render reaches the cap, `log` gets one warning naming the cap — no URL, host
+ * or tenant — so a capped render is visible rather than read as images with
+ * no stored size (29f final review). Built per render and dropped with it.
  *
  * A rejection reaches every caller of the URLs in that call: it is ours. It
  * also ends the lookup's queries: the URLs queued behind it, and any asked
@@ -167,6 +170,7 @@ interface QueuedLookup {
  */
 export function perRenderLookup(
   lookup: ImageDimensionLookup,
+  log: (line: string) => void,
   maxUrls: number = IMAGE_LOOKUP_MAX_URLS_PER_RENDER,
 ): PerRenderLookup {
   if (!Number.isInteger(maxUrls) || maxUrls < 1) {
@@ -187,6 +191,8 @@ export function perRenderLookup(
    * failure must surface then too.
    */
   let runningAtShut: Promise<unknown> | null = null;
+  /** Set once this render has warned that it reached `maxUrls`: one line per render. */
+  let capWarned = false;
 
   const pump = (): void => {
     if (failed !== null) {
@@ -220,7 +226,16 @@ export function perRenderLookup(
       if (known.has(url)) continue;
       // Past the cap: not looked up, so not remembered — answered below as
       // having no stored size, which is what the render then counts it as.
-      if (known.size >= maxUrls) continue;
+      if (known.size >= maxUrls) {
+        if (!capWarned) {
+          capWarned = true;
+          log(
+            `render image lookup: a render asked for more than ${maxUrls} distinct image URLs ` +
+              "(IMAGE_LOOKUP_MAX_URLS_PER_RENDER); the rest are not looked up, and their <img> count as noDimensions",
+          );
+        }
+        continue;
+      }
       known.set(
         url,
         new Promise<StoredImage | undefined>((resolve, reject) => {
