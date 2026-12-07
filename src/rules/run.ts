@@ -1,5 +1,7 @@
 import { and, asc, eq, gt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
+import { withLanes } from "../db/lanes.js";
+import { RULES_DB_LANES } from "../db/pool-budget.js";
 import { MAINTAINED_TABLES, assertCanMaintain, type MaintainedTable } from "../db/maintenance.js";
 import { crawls, issues, metrics, pages } from "../db/schema.js";
 import { deriveClickDepth } from "./derive/click-depth.js";
@@ -311,12 +313,15 @@ function withCause(error: unknown): string {
  * `seams` is for tests only (`RunSeams`); every production caller omits it.
  */
 export async function runRules(
-  db: Db,
+  mainDb: Db,
   crawlId: string,
   registry: Registry,
   opts: RunOptions = {},
   seams: RunSeams = {},
 ): Promise<RunSummary> {
+  // THE RUN'S LANES (29f G2): the page pass, the foreground and the background
+  // chain share `RULES_DB_LANES` main-pool clients (src/db/lanes.ts).
+  const db = withLanes(mainDb, RULES_DB_LANES, `rules run of ${crawlId}`);
   // A crawl id nothing knows selects no pages, and a run over no pages looks
   // exactly like a clean site: zero findings, no error. Ask the `crawls` table
   // first so a typo or a deleted crawl is an error rather than a green report

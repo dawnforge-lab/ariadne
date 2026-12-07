@@ -79,11 +79,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { desc, eq, sql, type SQL } from "drizzle-orm";
 import type pg from "pg";
 import { closeDb, createDb, type Db } from "../src/db/client.js";
-import {
-  RENDER_RUN_PEAK_CLIENTS,
-  RULES_RUN_PEAK_CLIENTS,
-  WORKER_JOB_PEAK_CLIENTS,
-} from "../src/db/pool-budget.js";
+import { CRAWL_DB_LANES, RENDER_RUN_PEAK_CLIENTS, RULES_DB_LANES } from "../src/db/pool-budget.js";
 import { assertHeapCap } from "../src/runtime/heap-cap.js";
 import { CRAWL_DEFAULTS, resumeCrawl, runCrawl, type CrawlSummary } from "../src/crawl/loop.js";
 import { setControlRequest } from "../src/crawl/control.js";
@@ -271,11 +267,16 @@ const POOL_SAMPLE_MS = 5;
 
 type PoolPhase = "crawl" | "render" | "rules";
 
-/** Each phase's limit: a crawl is the first link of a worker job, so it is held to the job's peak. */
+/**
+ * Each phase's limit: its run's lanes (29f Task 12, src/db/lanes.ts). The crawl
+ * is laned at `CRAWL_DB_LANES` (the worker job's cap, of which it is the first
+ * link), the render at its `renderConcurrency` — the default here, so
+ * `RENDER_RUN_PEAK_CLIENTS` — and the rules at `RULES_DB_LANES`.
+ */
 const POOL_PHASE_LIMITS: Record<PoolPhase, { limit: number; constant: string }> = {
-  crawl: { limit: WORKER_JOB_PEAK_CLIENTS, constant: "WORKER_JOB_PEAK_CLIENTS" },
+  crawl: { limit: CRAWL_DB_LANES, constant: "CRAWL_DB_LANES" },
   render: { limit: RENDER_RUN_PEAK_CLIENTS, constant: "RENDER_RUN_PEAK_CLIENTS" },
-  rules: { limit: RULES_RUN_PEAK_CLIENTS, constant: "RULES_RUN_PEAK_CLIENTS" },
+  rules: { limit: RULES_DB_LANES, constant: "RULES_DB_LANES" },
 };
 
 interface PoolPhasePeak {

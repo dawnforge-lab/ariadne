@@ -37,6 +37,7 @@ import { URL_FINDING_CAP } from "../../src/rules/query/crawl-evidence.js";
 import { RENDER_PASS_EVIDENCE } from "../../src/rules/metric/render-metrics.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { recordingDb } from "../helpers/recording-db.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 const TOKEN = "test-token-0123456789abcdef";
@@ -200,9 +201,19 @@ async function riggedServer(
         return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       },
     });
+  // And at the main pool, for the statements a run makes: a crawl, a render
+  // pass and a rules run each work on a laned Db of their own over `$pool`
+  // (src/db/lanes.ts, 29f Task 12), which the methods above never see. A
+  // broken `select` / `insert` / `update` / `delete` refuses that kind of
+  // statement there too, plain or in a transaction.
+  const statementKinds = Object.keys(broken).filter((name) => ["select", "insert", "update", "delete"].includes(name));
+  const poolRig = recordingDb(db, (text) => {
+    for (const kind of statementKinds) if (new RegExp(`^\\s*${kind}\\b`, "i").test(text)) broken[kind]!();
+  }).$pool;
   const rigged = new Proxy(db, {
     get(target, prop) {
       if (typeof prop === "string" && prop in broken) return broken[prop];
+      if (prop === "$pool" && statementKinds.length > 0) return poolRig;
       if (prop === "transaction" && Object.keys(broken).length > 0) return brokenIn(target).transaction;
       const value = Reflect.get(target, prop) as unknown;
       const bound =

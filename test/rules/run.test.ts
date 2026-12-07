@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq, sql, type SQL } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { eq, sql } from "drizzle-orm";
 import { closeDb, createDb, type Db } from "../../src/db/client.js";
 import { runMigrations } from "../../src/db/migrate.js";
 import {
@@ -34,6 +33,7 @@ import type {
 import { mkDiscovery, mkHostProbe } from "./mk-discovery.js";
 import { CLEAN_META, mkPage } from "./mk-page.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { recordingDb } from "../helpers/recording-db.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 /**
@@ -591,25 +591,17 @@ describe("runRules against the database", () => {
       },
     ]);
 
-    // Every ANALYZE this run executes through `execute`, rendered to text.
-    const dialect = new PgDialect();
+    // Every ANALYZE and VACUUM this run executes outside a transaction, as its
+    // main pool sees it (the run works on a laned Db of its own over that pool:
+    // test/helpers/recording-db.ts). A transaction's own ANALYZEs — of a rule's
+    // or a derivation's temporary tables — are not the run's statistics passes.
     const analyzeStatements: string[] = [];
     const vacuumStatements: string[] = [];
-    const recording = new Proxy(db, {
-      get(target, prop, receiver) {
-        const value = Reflect.get(target, prop, receiver);
-        if (typeof value !== "function") return value;
-        if (prop === "execute") {
-          return (query: SQL) => {
-            const text = dialect.sqlToQuery(query).sql;
-            if (/^\s*analyze\b/i.test(text)) analyzeStatements.push(text);
-            if (/^\s*vacuum\b/i.test(text)) vacuumStatements.push(text.replace(/\s+/g, " ").trim());
-            return value.call(target, query);
-          };
-        }
-        return value.bind(target);
-      },
-    }) as Db;
+    const recording = recordingDb(db, (text, site) => {
+      if (site !== "pool") return;
+      if (/^\s*analyze\b/i.test(text)) analyzeStatements.push(text);
+      if (/^\s*vacuum\b/i.test(text)) vacuumStatements.push(text.replace(/\s+/g, " ").trim());
+    });
 
     await runRules(recording, crawlId, buildRegistry());
 

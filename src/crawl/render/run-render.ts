@@ -94,6 +94,7 @@ import { isDeepStrictEqual } from "node:util";
 import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
+import { withLanes } from "../../db/lanes.js";
 import { crawls } from "../../db/schema.js";
 import { describeError } from "../../errors.js";
 import {
@@ -645,7 +646,7 @@ export function resourceImageLookup(
  * classified `render_error` rather than as a throw at all.
  */
 export async function runRenderPass(
-  db: Db,
+  mainDb: Db,
   crawlId: string,
   cfg: RenderPassConfig,
   opts: RenderPassOptions = {},
@@ -660,6 +661,10 @@ export async function runRenderPass(
       `runRenderPass: renderConcurrency must be an integer ≥ 1, got ${concurrency}`,
     );
   }
+  // THE PASS'S LANES (29f G2): one main-pool client per render worker, its
+  // image-size lookups included (src/db/lanes.ts) — `RENDER_RUN_PEAK_CLIENTS`
+  // at the default concurrency.
+  const db = withLanes(mainDb, concurrency, `render pass of ${crawlId}`);
   // Before anything is selected or launched: credentials the crawl needed and
   // this pass was not given stop it here, with nothing written.
   requireCredentials(crawlId, cfg.siteUrl, cfg.credentialShape, cfg.credentials);

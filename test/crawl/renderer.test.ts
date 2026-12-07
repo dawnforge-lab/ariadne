@@ -78,6 +78,7 @@ import {
   runRenderPass,
 } from "../../src/crawl/render/run-render.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { recordingDb } from "../helpers/recording-db.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 function databaseUrl(): string {
@@ -2100,16 +2101,11 @@ describe("runRenderPass", () => {
       const crawlId = await newCrawl(["/csr"]);
       const raw = new Error("no browser");
       const spy = vi.spyOn(PageRenderer, "launch").mockRejectedValueOnce(raw);
-      const failing = {
-        update: () => {
-          throw new Error("db down");
-        },
-      } as unknown as Db;
-      // selection runs on the real db inside a transaction, so wrap only the
-      // post-selection update: proxy `update`, delegate everything else.
-      const proxy = new Proxy(db, {
-        get: (target, prop, receiver) =>
-          prop === "update" ? failing.update : Reflect.get(target, prop, receiver),
+      // Selection runs inside a transaction, so refuse only the updates run
+      // outside one — the record of the launch failure — at the main pool the
+      // pass's laned Db delegates to (src/db/lanes.ts).
+      const proxy = recordingDb(db, (text, site) => {
+        if (site === "pool" && /^\s*update\b/i.test(text)) throw new Error("db down");
       });
       try {
         const err = await runRenderPass(proxy, crawlId, passConfig()).then(

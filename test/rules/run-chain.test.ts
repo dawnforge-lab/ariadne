@@ -16,8 +16,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql, type SQL } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { and, eq, sql } from "drizzle-orm";
 import { deriveLinkScore } from "../../src/rules/derive/link-score.js";
 
 import { closeDb, createDb, type Db } from "../../src/db/client.js";
@@ -43,6 +42,7 @@ import { mkDiscovery, mkHostProbe } from "./mk-discovery.js";
 import { CLEAN_META, mkPage } from "./mk-page.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
+import { recordingDb } from "../helpers/recording-db.js";
 
 function databaseUrl(): string {
   const url = process.env.DATABASE_URL;
@@ -326,21 +326,10 @@ describe("runRules with the link chain in the background", () => {
     // the vacuum statement as the recording Db sees it, and a marker the test
     // drops after the last derivation has finished.
     const events: string[] = [];
-    const dialect = new PgDialect();
-    const recording = new Proxy(db, {
-      get(target, prop, receiver) {
-        const value = Reflect.get(target, prop, receiver);
-        if (typeof value !== "function") return value;
-        if (prop === "execute") {
-          return (query: SQL) => {
-            const text = dialect.sqlToQuery(query).sql;
-            if (/^\s*vacuum\b/i.test(text)) events.push(text.replace(/\s+/g, " ").trim());
-            return value.call(target, query);
-          };
-        }
-        return value.bind(target);
-      },
-    }) as Db;
+    // As the run's main pool sees it (test/helpers/recording-db.ts).
+    const recording = recordingDb(db, (text) => {
+      if (/^\s*vacuum\b/i.test(text)) events.push(text.replace(/\s+/g, " ").trim());
+    });
     const chain = BACKGROUND_CHAIN.map((fn): Derivation => {
       if (fn !== deriveLinkScore) return fn;
       // The last derivation, wrapped so the event log can say when it was done.

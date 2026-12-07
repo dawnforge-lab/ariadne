@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CRAWL_DB_LANES,
   DEFAULT_API_MAX_RUNS,
   DEFAULT_DB_POOL_MAX,
   DEFAULT_TENANT_MAX_API_RUNS,
   POOL_RESERVE,
   RENDER_RUN_PEAK_CLIENTS,
+  RULES_DB_LANES,
   RULES_RUN_PEAK_CLIENTS,
   WORKER_JOB_PEAK_CLIENTS,
   assertPoolBudget,
@@ -56,8 +58,12 @@ describe("parseTenantMaxApiRuns (29f G2)", () => {
 });
 
 describe("assertPoolBudget (29f G2)", () => {
-  it("pins the measured peaks and the reserve", () => {
+  it("pins the caps and the reserve", () => {
     expect([RULES_RUN_PEAK_CLIENTS, RENDER_RUN_PEAK_CLIENTS, WORKER_JOB_PEAK_CLIENTS, POOL_RESERVE]).toEqual([2, 4, 4, 2]);
+  });
+
+  it("lanes the runs at those caps (Task 12): a crawl at the job's, a rules run at the rules run's", () => {
+    expect([CRAWL_DB_LANES, RULES_DB_LANES]).toEqual([WORKER_JOB_PEAK_CLIENTS, RULES_RUN_PEAK_CLIENTS]);
   });
 
   it("the defaults fit: the API at 3 runs needs exactly the default pool of 14, and 13 does not", () => {

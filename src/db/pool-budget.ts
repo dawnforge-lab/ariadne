@@ -52,18 +52,26 @@ export function parseTenantMaxApiRuns(raw: string | undefined): number {
 export const POOL_RESERVE = 2;
 
 /**
- * The most main-pool clients one judgement (`runRulesLink`) run holds at once,
- * MEASURED by test/db/pool-peak.test.ts (a sampler reading
- * `totalCount - idleCount` every 5 ms over the fixture site crawl, pool 14):
- * three runs read 2, 2, 2.
+ * The most main-pool clients one judgement (`runRules`) run holds at once — a
+ * CAP BY CONSTRUCTION since 29f Task 12: the run is laned (`withLanes`,
+ * src/db/lanes.ts) at `RULES_DB_LANES`, this value. History: before the lanes,
+ * test/db/pool-peak.test.ts measured it (a sampler reading `totalCount -
+ * idleCount` every 5 ms over the fixture site crawl, pool 14): three runs read
+ * 2, 2, 2, and that reading was pinned.
  */
 export const RULES_RUN_PEAK_CLIENTS = 2;
 
+/** The lanes a rules run is given (`runRules`): `RULES_RUN_PEAK_CLIENTS`. */
+export const RULES_DB_LANES = RULES_RUN_PEAK_CLIENTS;
+
 /**
- * The most main-pool clients one render pass (`runRenderLink`) holds at once,
- * measured the same way: three runs read 4, 3, 3, and the highest is pinned.
- * It is one client per render worker (`renderConcurrency`, default 4), each
- * leasing and writing through the main pool on its own.
+ * The most main-pool clients one render pass (`runRenderPass`) holds at once at
+ * the default `renderConcurrency` (4) — a CAP BY CONSTRUCTION since 29f Task 12:
+ * the pass is laned at its `renderConcurrency`, one lane per render worker, and
+ * neither the API nor a chain passes any other value. History: measured the
+ * same way before the lanes, three runs read 4, 3, 3, and the highest was
+ * pinned; it is one client per render worker, each leasing and writing through
+ * the main pool on its own.
  *
  * Including its image-size lookups (29f Task 11): the 1k gate smoke runs read
  * 8 and 6 because every render let four lookups wait on the pool at once and
@@ -77,10 +85,18 @@ export const RENDER_RUN_PEAK_CLIENTS = 4;
 
 /**
  * The most main-pool clients one worker job holds at once (a crawl, then its
- * chained render and rules, on a worker of concurrency 1), measured the same
- * way: three runs read 4, 4, 3, and the highest is pinned. The render link sets it.
+ * chained render and rules, on a worker of concurrency 1) — a CAP BY
+ * CONSTRUCTION since 29f Task 12: the crawl is laned at `CRAWL_DB_LANES`, this
+ * value, and its links at the render and rules caps above, neither larger.
+ * History: measured the same way on an eight-page chain, three runs read 4, 4,
+ * 3; the 29f gate's first attempt then read 14 for a 50k crawl (the loop keeps
+ * up to `maxConcurrency` handlers in flight, each writing through the pool),
+ * which is why the cap is now enforced rather than measured.
  */
 export const WORKER_JOB_PEAK_CLIENTS = 4;
+
+/** The lanes a crawl is given (`runCrawl`, `resumeCrawl`): `WORKER_JOB_PEAK_CLIENTS`. */
+export const CRAWL_DB_LANES = WORKER_JOB_PEAK_CLIENTS;
 
 /**
  * Refuse, at boot, settings whose runs cannot fit the main pool. Only the API
