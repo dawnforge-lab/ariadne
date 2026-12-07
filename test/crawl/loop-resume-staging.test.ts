@@ -82,6 +82,12 @@ interface MutableSite {
   robotsDown: boolean;
   sitemapDown: boolean;
   pageDelayMs: number;
+  /**
+   * Crawls already on this address when the site started. The port is recycled
+   * by the OS, and the shared dev database can hold another run's crawl of the
+   * same `http://127.0.0.1:<port>/`; those rows are not this test's.
+   */
+  foreign: Set<string>;
 }
 
 function path(req: IncomingMessage): string {
@@ -108,7 +114,14 @@ function sitemapXml(s: MutableSite): string {
 }
 
 async function mutableSite(listed: string[]): Promise<MutableSite> {
-  const s: MutableSite = { base: "", listed, robotsDown: false, sitemapDown: false, pageDelayMs: 0 };
+  const s: MutableSite = {
+    base: "",
+    listed,
+    robotsDown: false,
+    sitemapDown: false,
+    pageDelayMs: 0,
+    foreign: new Set(),
+  };
   const server = createServer((req, res: ServerResponse) => {
     const p = path(req);
     if (p === "/robots.txt") {
@@ -141,6 +154,8 @@ async function mutableSite(listed: string[]): Promise<MutableSite> {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   s.base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const earlier = await db.select({ id: crawls.id }).from(crawls).where(eq(crawls.siteUrl, `${s.base}/`));
+  s.foreign = new Set(earlier.map((r) => r.id));
   servers.push(server);
   return s;
 }
@@ -177,10 +192,18 @@ function config(s: MutableSite, overrides: Partial<CrawlConfig> = {}): CrawlConf
   };
 }
 
-/** The one crawl of `s` (every test owns its site, so there is never a second). */
+/**
+ * The one crawl of `s` this test made. Every test owns its site, but not its
+ * port: crawls that were on the address before the site started are excluded.
+ */
 async function crawlIdOf(s: MutableSite): Promise<string> {
-  const rows = await db.select({ id: crawls.id }).from(crawls).where(eq(crawls.siteUrl, `${s.base}/`));
-  if (rows.length !== 1) throw new Error(`expected one crawl of ${s.base}/, found ${rows.length}`);
+  const all = await db.select({ id: crawls.id }).from(crawls).where(eq(crawls.siteUrl, `${s.base}/`));
+  const rows = all.filter((r) => !s.foreign.has(r.id));
+  if (rows.length !== 1) {
+    throw new Error(
+      `expected one crawl of ${s.base}/ made by this test, found ${rows.length} (${s.foreign.size} earlier crawl(s) of the same address excluded)`,
+    );
+  }
   return rows[0]!.id;
 }
 
