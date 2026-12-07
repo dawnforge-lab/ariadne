@@ -14,14 +14,7 @@
 import type pg from "pg";
 
 import type { Db } from "../../src/db/client.js";
-
-function textOf(config: unknown): string {
-  if (typeof config === "string") return config;
-  if (typeof config === "object" && config !== null && typeof (config as { text?: unknown }).text === "string") {
-    return (config as { text: string }).text;
-  }
-  throw new TypeError(`recordingDb: a statement with no SQL text: ${typeof config}`);
-}
+import { textOf } from "../../src/db/lanes.js";
 
 /** Where a statement ran: on the pool itself, or on a transaction's own client. */
 export type StatementSite = "pool" | "transaction";

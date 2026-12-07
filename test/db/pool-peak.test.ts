@@ -29,6 +29,7 @@ import {
   CRAWL_DB_LANES,
   DEFAULT_DB_POOL_MAX,
   RENDER_RUN_PEAK_CLIENTS,
+  RULES_DB_LANES,
   RULES_RUN_PEAK_CLIENTS,
   WORKER_JOB_PEAK_CLIENTS,
 } from "../../src/db/pool-budget.js";
@@ -209,7 +210,7 @@ describe("peak main-pool clients per run (29f G2)", () => {
     const max = await peakOf(db, async () => {
       await runRulesLink(db, tenant, crawlId, buildRegistry());
     });
-    console.log(`[pool-peak] rules: ${max} client(s) at most (lanes ${RULES_RUN_PEAK_CLIENTS})`);
+    console.log(`[pool-peak] rules: ${max} client(s) at most (lanes ${RULES_DB_LANES})`);
     expect(max, "the sampler saw no busy client: it is reading the wrong pool").toBeGreaterThan(0);
     expect(max).toBeLessThanOrEqual(RULES_RUN_PEAK_CLIENTS);
   }, 180_000);

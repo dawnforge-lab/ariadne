@@ -95,6 +95,7 @@ import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
 import { withLanes } from "../../db/lanes.js";
+import { RENDER_RUN_PEAK_CLIENTS } from "../../db/pool-budget.js";
 import { crawls } from "../../db/schema.js";
 import { describeError } from "../../errors.js";
 import {
@@ -659,6 +660,15 @@ export async function runRenderPass(
     // is what a refusal means — would be the wrong advice. See the class.
     throw new RangeError(
       `runRenderPass: renderConcurrency must be an integer ≥ 1, got ${concurrency}`,
+    );
+  }
+  // The boot pool budget counts a render pass at `RENDER_RUN_PEAK_CLIENTS`
+  // main-pool clients, one per worker; a caller asking for more workers would
+  // outrun it. A defect of the caller, so a `RangeError` like the one above.
+  if (concurrency > RENDER_RUN_PEAK_CLIENTS) {
+    throw new RangeError(
+      `runRenderPass: renderConcurrency ${concurrency} exceeds RENDER_RUN_PEAK_CLIENTS ` +
+        `(${RENDER_RUN_PEAK_CLIENTS}), the render pass's share of the boot pool budget`,
     );
   }
   // THE PASS'S LANES (29f G2): one main-pool client per render worker, its

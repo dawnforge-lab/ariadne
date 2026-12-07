@@ -1951,6 +1951,15 @@ describe("runRenderPass", () => {
     expect(RENDER_PASS_DEFAULTS.renderConcurrency).toBe(4);
   });
 
+  it("refuses more render workers than the boot pool budget counts a pass at (29f G2)", async () => {
+    // Before any read or write: the crawl id need not exist.
+    await expect(runRenderPass(db, "crawl_none", passConfig({ renderConcurrency: 5 }))).rejects.toThrow(
+      new RangeError(
+        "runRenderPass: renderConcurrency 5 exceeds RENDER_RUN_PEAK_CLIENTS (4), the render pass's share of the boot pool budget",
+      ),
+    );
+  });
+
   it("refuses to run while the crawl is still live", async () => {
     const crawlId = await newCrawl(["/csr"]);
     // A URL the crawl has not reached yet, leased by the worker still crawling.

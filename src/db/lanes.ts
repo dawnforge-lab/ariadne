@@ -34,7 +34,18 @@
  * scope (`marks.run`), so sibling tasks of the same run (a `Promise.all` of
  * handlers, separate render workers) started before it never inherit it: each
  * takes its own lane and waits its turn. Two laned Dbs are two runs; a
- * transaction on one may query the other.
+ * transaction on one may query the other. The check catches only the SAME
+ * async chain asking twice: a transaction callback that awaits a query a
+ * sibling task started still deadlocks, silently, once every lane is held
+ * that way — such code must not be written.
+ *
+ * A TRANSACTION THAT NEVER RELEASES ITS CLIENT is caught too. The driver runs
+ * BEGIN before the try/finally that releases the client, so a BEGIN that
+ * throws (a dropped connection) would keep the client, and its lane, forever.
+ * `transaction` checks its mark when the driver's call settles: a client still
+ * held is released with an error (pg destroys it rather than pooling it), the
+ * lane given back, and the run's error says so, carrying the driver's own as
+ * its `cause`.
  *
  * `$pool` stays the main pool (metrics, the gate's sampler and the scheduler
  * read it; nothing checks a client out of it directly), and `$live` the
@@ -52,6 +63,8 @@ import * as schema from "./schema.js";
 interface Mark {
   readonly pool: LanedPool;
   held: boolean;
+  /** While `held`: gives the client (destroyed, with an error) and its lane back. */
+  release: ((error: Error) => void) | null;
   readonly parent: Mark | undefined;
 }
 
@@ -94,7 +107,7 @@ class Lanes {
 }
 
 /** The statement text of a `pg` query argument: a string, or a config object's `text`. */
-function textOf(config: unknown): string {
+export function textOf(config: unknown): string {
   if (typeof config === "string") return config;
   if (typeof config === "object" && config !== null && typeof (config as { text?: unknown }).text === "string") {
     return (config as { text: string }).text;
@@ -152,29 +165,53 @@ class LanedPool {
       this.lanes.give();
       throw error;
     }
-    mark.held = true;
     let released = false;
-    return {
-      query: client.query.bind(client) as pg.PoolClient["query"],
-      release: (error?: Error | boolean) => {
-        if (released) throw new Error(`${this.label}: a transaction's client was released twice`);
-        released = true;
-        mark.held = false;
-        try {
-          client.release(error);
-        } finally {
-          this.lanes.give();
-        }
-      },
+    const release = (error?: Error | boolean): void => {
+      if (released) throw new Error(`${this.label}: a transaction's client was released twice`);
+      released = true;
+      mark.held = false;
+      mark.release = null;
+      try {
+        client.release(error);
+      } finally {
+        this.lanes.give();
+      }
     };
+    mark.held = true;
+    mark.release = release;
+    return { query: client.query.bind(client) as pg.PoolClient["query"], release };
   }
 
-  /** Run a transaction (`begin`) in a scope that marks this pool held by its chain. */
-  transaction<T>(begin: () => Promise<T>): Promise<T> {
+  /**
+   * Run a transaction (`begin`) in a scope that marks this pool held by its
+   * chain; a client the driver left unreleased is destroyed and its lane given
+   * back (module header). Async, so every refusal is a rejection, as drizzle's
+   * own `transaction` gives it.
+   */
+  async transaction<T>(begin: () => Promise<T>): Promise<T> {
     // Before the scope: a transaction asked for from inside another of this
     // Db's transactions is itself a second hold.
     this.refuseSecondHold();
-    return marks.run({ pool: this, held: false, parent: marks.getStore() }, begin);
+    const mark: Mark = { pool: this, held: false, release: null, parent: marks.getStore() };
+    let failed = false;
+    let failure: unknown;
+    let value: T | undefined;
+    try {
+      value = await marks.run(mark, begin);
+    } catch (error) {
+      failed = true;
+      failure = error;
+    }
+    if (mark.held) {
+      const leak = new Error(
+        `${this.label}: the driver never released its transaction client; it was destroyed and its lane given back`,
+        ...(failed ? [{ cause: failure }] : []),
+      );
+      mark.release!(leak);
+      throw leak;
+    }
+    if (failed) throw failure;
+    return value as T;
   }
 
   /** Throw the double-hold sentence when the calling async chain already holds a lane of this pool. */

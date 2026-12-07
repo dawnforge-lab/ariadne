@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 
 import { closeDb, createDb, type Db } from "../../src/db/client.js";
 import { withLanes } from "../../src/db/lanes.js";
+import { recordingDb } from "../helpers/recording-db.js";
 
 function databaseUrl(): string {
   const url = process.env.DATABASE_URL;
@@ -139,9 +140,14 @@ describe("withLanes (29f G2)", () => {
     const laned = withLanes(db, 2, "lanes-nested");
     const error = await laned
       .transaction(async () => {
-        await laned.transaction(async (inner) => {
-          await inner.execute(sql`select 1`);
-        });
+        // A rejection, never a synchronous throw: drizzle's own API shape.
+        let inner: Promise<void> | undefined;
+        expect(() => {
+          inner = laned.transaction(async (t) => {
+            await t.execute(sql`select 1`);
+          });
+        }).not.toThrow();
+        await inner;
       })
       .then(
         () => null,
@@ -212,6 +218,73 @@ describe("withLanes (29f G2)", () => {
     await expect(client.connect()).rejects.toThrow(
       /^lanes-guard: a laned pool was asked for a client outside a transaction of its own Db/,
     );
+  });
+
+  it("a savepoint inside a laned transaction runs on the transaction's own client", async () => {
+    const laned = withLanes(db, 1, "lanes-savepoint");
+    const { outer, inner, kept } = await laned.transaction(async (t) => {
+      const outerPid = (await t.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)).rows[0]!.pid;
+      await t.execute(sql`create temporary table lanes_sp (i int) on commit drop`);
+      const innerPid = await t.transaction(async (sp) => {
+        await sp.execute(sql`insert into lanes_sp values (1)`);
+        return (await sp.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)).rows[0]!.pid;
+      });
+      // A savepoint rolled back undoes only its own work.
+      await t
+        .transaction(async (sp) => {
+          await sp.execute(sql`insert into lanes_sp values (2)`);
+          throw new Error("roll the savepoint back");
+        })
+        .catch(() => undefined);
+      const rows = (await t.execute<{ i: number }>(sql`select i from lanes_sp order by i`)).rows.map((r) => r.i);
+      return { outer: outerPid, inner: innerPid, kept: rows };
+    });
+    expect(inner).toBe(outer);
+    expect(kept).toEqual([1]);
+  });
+
+  it("a BEGIN that fails does not keep its lane: the client is destroyed, the lane given back, the error loud", async () => {
+    // The driver runs BEGIN before the try/finally that releases its client.
+    // Refused at the main pool for the first two transactions, BEGIN fails on
+    // both lanes; were they leaked, the transactions after would wait forever.
+    let refusals = 2;
+    const dropped = new Error("connection dropped at BEGIN (test rig)");
+    const rigged = recordingDb(db, (text, site) => {
+      if (site === "transaction" && /^\s*begin\b/i.test(text) && refusals > 0) {
+        refusals -= 1;
+        throw dropped;
+      }
+    });
+    const laned = withLanes(rigged, 2, "lanes-begin");
+    const errors = await Promise.all(
+      [0, 1].map(() =>
+        laned
+          .transaction(async (t) => {
+            await t.execute(sql`select 1`);
+          })
+          .then(
+            () => null,
+            (e: unknown) => e as Error,
+          ),
+      ),
+    );
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(Error);
+      expect(error!.message).toBe(
+        "lanes-begin: the driver never released its transaction client; it was destroyed and its lane given back",
+      );
+      // The BEGIN's own failure is kept, as drizzle reported it.
+      const driver = error!.cause as Error;
+      expect(driver.message).toMatch(/^Failed query: begin/);
+      expect(driver.cause).toBe(dropped);
+    }
+    // Both lanes are free again: two transactions at once complete.
+    const done = await Promise.all(
+      [0, 1].map((i) =>
+        laned.transaction(async (t) => (await t.execute<{ i: number }>(sql`select ${i}::int as i`)).rows[0]!.i),
+      ),
+    );
+    expect(done).toEqual([0, 1]);
   });
 
   it("gives the lane back when a query fails", async () => {
