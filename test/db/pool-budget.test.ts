@@ -64,6 +64,8 @@ describe("assertPoolBudget (29f G2)", () => {
 
   it("lanes the runs at those caps (Task 12): a crawl at the job's, a rules run at the rules run's", () => {
     expect([CRAWL_DB_LANES, RULES_DB_LANES]).toEqual([WORKER_JOB_PEAK_CLIENTS, RULES_RUN_PEAK_CLIENTS]);
+    // The worker job's peak is derived from its links' lanes, so the budget cannot drift from them.
+    expect(WORKER_JOB_PEAK_CLIENTS).toBe(Math.max(CRAWL_DB_LANES, RENDER_RUN_PEAK_CLIENTS, RULES_DB_LANES));
   });
 
   it("the defaults fit: the API at 3 runs needs exactly the default pool of 14, and 13 does not", () => {

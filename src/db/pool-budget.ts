@@ -84,19 +84,24 @@ export const RULES_DB_LANES = RULES_RUN_PEAK_CLIENTS;
 export const RENDER_RUN_PEAK_CLIENTS = 4;
 
 /**
+ * The lanes a crawl is given (`runCrawl`, `resumeCrawl`, 29f Task 12): the
+ * most main-pool clients one crawl holds at once, by construction. History:
+ * the 29f gate's first attempt read 14 for a 50k crawl without lanes (the loop
+ * keeps up to `maxConcurrency` handlers in flight, each writing through the
+ * pool), which is why the cap is enforced rather than measured; with 4 lanes
+ * the 50k gate crawl read 4 and ran about 6 % slower (docs/gates/phase-29f.md).
+ */
+export const CRAWL_DB_LANES = 4;
+
+/**
  * The most main-pool clients one worker job holds at once (a crawl, then its
  * chained render and rules, on a worker of concurrency 1) — a CAP BY
- * CONSTRUCTION since 29f Task 12: the crawl is laned at `CRAWL_DB_LANES`, this
- * value, and its links at the render and rules caps above, neither larger.
- * History: measured the same way on an eight-page chain, three runs read 4, 4,
- * 3; the 29f gate's first attempt then read 14 for a 50k crawl (the loop keeps
- * up to `maxConcurrency` handlers in flight, each writing through the pool),
- * which is why the cap is now enforced rather than measured.
+ * CONSTRUCTION since 29f Task 12, and derived, not restated: the links run one
+ * after another, each laned, so the job's peak is the largest of their lanes.
+ * Raising any of them raises the worker's boot budget with it. History:
+ * measured on an eight-page chain before the lanes, three runs read 4, 4, 3.
  */
-export const WORKER_JOB_PEAK_CLIENTS = 4;
-
-/** The lanes a crawl is given (`runCrawl`, `resumeCrawl`): `WORKER_JOB_PEAK_CLIENTS`. */
-export const CRAWL_DB_LANES = WORKER_JOB_PEAK_CLIENTS;
+export const WORKER_JOB_PEAK_CLIENTS = Math.max(CRAWL_DB_LANES, RENDER_RUN_PEAK_CLIENTS, RULES_DB_LANES);
 
 /**
  * Refuse, at boot, settings whose runs cannot fit the main pool. Only the API
