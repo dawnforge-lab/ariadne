@@ -76,7 +76,7 @@ browser hurts a shared server:
     a pattern the codebase already trusts.
   - A beat that takes longer than half of `deadAfter` logs a warning naming the instance and
     the duration.
-- **The pool size becomes config.** `ARIADNE_DB_POOL_MAX` (default 10, today's value) is
+- **The pool size becomes config.** `ARIADNE_DB_POOL_MAX` (default 10, today's value; superseded: 14 (owner, 2026-12-02)) is
   parsed like `parseTenantMaxRunning` (runner.ts:63–72): a positive integer, or the process
   refuses to start naming the variable.
 - **Per-process cap on API runs.** `ARIADNE_API_MAX_RUNS` (default 3) caps the judgements
@@ -270,7 +270,7 @@ browser hurts a shared server:
    "this client's limit" is **429 `TENANT_BUSY`**. Existing busy refusals are 409, but those
    mean "this crawl is taken", not "come back later".
 3. **The defaults:** `ARIADNE_API_MAX_RUNS` 3, `ARIADNE_TENANT_MAX_API_RUNS` 1,
-   `ARIADNE_DB_POOL_MAX` 10, `POOL_RESERVE` 2.
+   `ARIADNE_DB_POOL_MAX` 10 (superseded: 14 (owner, 2026-12-02)), `POOL_RESERVE` 2.
 4. **The heartbeat** gets a dedicated pool of size 1 per process (one more connection per
    process).
 5. **The vacuum:** measured, with a decision rule set now; no change designed in advance.

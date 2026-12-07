@@ -252,14 +252,14 @@ describe("describeError", () => {
 - Produces:
   - `export function createDb(databaseUrl: string, opts?: { poolMax?: number }): Db` — main pool `max: opts.poolMax ?? DEFAULT_DB_POOL_MAX`.
   - `Db` gains `$live: NodePgDatabase<typeof schema> & { $pool: pg.Pool }` — a drizzle instance over its own `pg.Pool({ connectionString, max: 1 })`. Lazily connected (a `pg.Pool` opens nothing until used). `closeDb` ends both pools.
-  - In `src/db/pool-budget.ts`: `export const DEFAULT_DB_POOL_MAX = 10;` `export function parseDbPoolMax(raw: string | undefined): number` (refusal names `ARIADNE_DB_POOL_MAX`).
+  - In `src/db/pool-budget.ts`: `export const DEFAULT_DB_POOL_MAX = 10;` (superseded: 14 (owner, 2026-12-02)) `export function parseDbPoolMax(raw: string | undefined): number` (refusal names `ARIADNE_DB_POOL_MAX`).
   - `heartbeat(db, instanceId, runningJobIds, opts?: { warnAfterMs: number; log: (line: string) => void })` writes through `db.$live`. When a beat takes longer than `warnAfterMs` it logs `heartbeat: instance <id> beat took <n> ms (over <warnAfterMs> ms, half the liveness window)`. Every caller passes `warnAfterMs: timing.deadAfter / 2`.
   - `export function registerPoolMetrics(db: Db, role: InstanceRole): void` in `src/ops/metrics.ts` — gauges `ariadne_db_pool_total`, `ariadne_db_pool_idle`, `ariadne_db_pool_waiting`, label `role` only, read at scrape time (`collect()`) from the main pool's `totalCount`, `idleCount`, `waitingCount`. Called once per process in the three serve entrypoints; a second call for the same role throws.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test/worker/heartbeat-pool.test.ts` — `"the heartbeat advances while the main pool is saturated"`: `createDb(url, { poolMax: 2 })`; `registerInstance`; hold both main clients (`await db.$pool.connect()` ×2, released in `finally`); `await heartbeat(db, id, [])` resolves within `1_000` ms (`Promise.race` with a timer that rejects), and the instance row's `heartbeat_at` moved forward.
   - `"a slow beat is logged"`: `heartbeat(db, id, [], { warnAfterMs: 0, log })` → `log` called once with a line matching `/beat took \d+ ms/`.
-  - `test/db/pool-budget.test.ts`: `parseDbPoolMax(undefined) === 10`, `parseDbPoolMax("4") === 4`, and `"0"`, `"04"`, `" 4"`, `"4e0"`, `"x"` each throw `/ARIADNE_DB_POOL_MAX must be a positive whole number/`.
+  - `test/db/pool-budget.test.ts`: `parseDbPoolMax(undefined) === 10` (superseded: 14 (owner, 2026-12-02)), `parseDbPoolMax("4") === 4`, and `"0"`, `"04"`, `" 4"`, `"4e0"`, `"x"` each throw `/ARIADNE_DB_POOL_MAX must be a positive whole number/`.
   - `test/db/client.test.ts`: `createDb(url, { poolMax: 3 }).$pool.options.max === 3`; `$live.$pool.options.max === 1`; after `closeDb`, both pools report `ended`.
   - `test/ops/metrics.test.ts`: after `registerPoolMetrics(db, "api")` and holding one client, the registry text contains `ariadne_db_pool_total{role="api"} 1` and `ariadne_db_pool_idle{role="api"} 0`.
 - [ ] **Step 2: Run** those files — Expected: FAIL.
