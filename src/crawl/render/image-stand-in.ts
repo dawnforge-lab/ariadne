@@ -81,8 +81,26 @@ export type ImageDimensionLookup = (
  * Lookups one render may have waiting on the database at once (M2). A page
  * looping `new Image().src = "/x?" + i` pauses one image request per
  * iteration; each would otherwise take a pool connection of the pass.
+ *
+ * ONE (29f G2, Task 11). Each lookup is a main-pool checkout, and a render
+ * pass is budgeted at one client per render worker (`RENDER_RUN_PEAK_CLIENTS`
+ * = `renderConcurrency`). At 4, two renders of the 1k gate fixture (four
+ * `<img>` each) held eight clients at once — every one of them a lookup. The
+ * query is one index probe on `resources (crawl_id, url)`, so serialising a
+ * page's lookups costs milliseconds, not a render's worth of time.
  */
-export const IMAGE_LOOKUP_CONCURRENCY = 4;
+export const IMAGE_LOOKUP_CONCURRENCY = 1;
+
+/**
+ * A render's lookup (`perRenderLookup`): an `ImageDimensionLookup` plus
+ * `idle`, which resolves once no call it started — running or queued — still
+ * holds or waits for a database client. The render awaits it before it
+ * returns (29f G2, Task 11): a page's request is failed when the render
+ * ends, but the query behind it would otherwise run on, and the worker's
+ * next write would ask for a second client while this one is still held.
+ * It never rejects.
+ */
+export type PerRenderLookup = ImageDimensionLookup & { idle(): Promise<void> };
 
 /**
  * The per-render face of an `ImageDimensionLookup` (M2): each normalised URL
@@ -95,8 +113,10 @@ export const IMAGE_LOOKUP_CONCURRENCY = 4;
 export function perRenderLookup(
   lookup: ImageDimensionLookup,
   concurrency: number = IMAGE_LOOKUP_CONCURRENCY,
-): ImageDimensionLookup {
+): PerRenderLookup {
   const known = new Map<string, Promise<StoredImage | undefined>>();
+  /** Calls started and not yet settled, queued ones included: what `idle` waits for. */
+  const calls = new Set<Promise<unknown>>();
   let running = 0;
   const queued: Array<() => void> = [];
   const claim = async (): Promise<void> => {
@@ -112,7 +132,7 @@ export function perRenderLookup(
     if (next === undefined) running -= 1;
     else next();
   };
-  return async (urls) => {
+  const ask: ImageDimensionLookup = async (urls) => {
     const missing = [...new Set(urls)].filter((url) => !known.has(url));
     if (missing.length > 0) {
       const call = (async () => {
@@ -123,6 +143,12 @@ export function perRenderLookup(
           free();
         }
       })();
+      calls.add(call);
+      // Settled either way: a rejection still reaches every caller below.
+      void call.then(
+        () => calls.delete(call),
+        () => calls.delete(call),
+      );
       for (const url of missing) known.set(url, call.then((found) => found.get(url)));
     }
     const answers = await Promise.all(urls.map((url) => known.get(url)!));
@@ -133,6 +159,15 @@ export function perRenderLookup(
     });
     return found;
   };
+  return Object.assign(ask, {
+    idle: async (): Promise<void> => {
+      // Each call's outcome is its callers' (a rejection already reached them,
+      // and through them the render's `guard`): this only waits for the pool
+      // to be given back. Looped, because a call settling can hand the slot to
+      // one queued behind it.
+      while (calls.size > 0) await Promise.allSettled([...calls]);
+    },
+  });
 }
 
 function isDimension(n: unknown): n is number {

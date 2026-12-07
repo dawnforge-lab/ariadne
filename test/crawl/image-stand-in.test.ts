@@ -276,7 +276,8 @@ describe("perRenderLookup (M2)", () => {
   });
 
   it(`never has more than ${IMAGE_LOOKUP_CONCURRENCY} lookups waiting on the database at once`, async () => {
-    expect(IMAGE_LOOKUP_CONCURRENCY).toBe(4);
+    // One: each lookup is a main-pool client, and a render worker is budgeted one (29f G2, Task 11).
+    expect(IMAGE_LOOKUP_CONCURRENCY).toBe(1);
     const m = manualLookup();
     const capped = perRenderLookup(m.lookup);
     const all = Array.from({ length: 12 }, (_, i) => capped([`u${i}`]));
@@ -287,6 +288,35 @@ describe("perRenderLookup (M2)", () => {
     expect(answers.every((a) => a.size === 1)).toBe(true);
     expect(m.calls.length).toBe(12);
     expect(m.max()).toBe(IMAGE_LOOKUP_CONCURRENCY);
+  });
+
+  it("idle resolves only once every call, running or queued, has settled, and never rejects (29f G2)", async () => {
+    const m = manualLookup();
+    const capped = perRenderLookup(m.lookup);
+    const all = Array.from({ length: 3 }, (_, i) => capped([`u${i}`]));
+    let idle = false;
+    const waiting = capped.idle().then(() => {
+      idle = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(idle).toBe(false);
+    // The first answered: the second now holds the slot, the third still queues.
+    m.pending.shift()!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(idle).toBe(false);
+    await m.releaseAll();
+    await waiting;
+    expect(idle).toBe(true);
+    await Promise.all(all);
+    // A rejected call is its callers' error, not idle's.
+    const failing = perRenderLookup(async () => {
+      throw new Error("db down");
+    });
+    const asked = failing(["u"]);
+    await expect(failing.idle()).resolves.toBeUndefined();
+    await expect(asked).rejects.toThrow("db down");
+    // Nothing asked: idle at once.
+    await expect(perRenderLookup(m.lookup).idle()).resolves.toBeUndefined();
   });
 
   it("passes a rejection through to every caller of that URL: it is ours", async () => {

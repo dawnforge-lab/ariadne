@@ -64,6 +64,12 @@ export const RULES_RUN_PEAK_CLIENTS = 2;
  * measured the same way: three runs read 4, 3, 3, and the highest is pinned.
  * It is one client per render worker (`renderConcurrency`, default 4), each
  * leasing and writing through the main pool on its own.
+ *
+ * Including its image-size lookups (29f Task 11): the 1k gate smoke runs read
+ * 8 and 6 because every render let four lookups wait on the pool at once and
+ * returned with one still running. A render now runs one at a time
+ * (`IMAGE_LOOKUP_CONCURRENCY`) and returns only once none is left
+ * (test/crawl/render-pool.test.ts counts the pool's own checkouts).
  */
 export const RENDER_RUN_PEAK_CLIENTS = 4;
 

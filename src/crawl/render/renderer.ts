@@ -120,9 +120,11 @@
  *    `imageDimensions` is null. A lookup that rejects is OURS: it shuts the
  *    render and `render` throws, like any protocol command of ours that
  *    failed. Per render, each URL is looked up once and at most
- *    `IMAGE_LOOKUP_CONCURRENCY` lookups wait on the database at a time
+ *    `IMAGE_LOOKUP_CONCURRENCY` lookups (one) wait on the database at a time
  *    (`perRenderLookup`), so a page that loops image requests cannot flood
- *    the pass's pool. A cors-mode image (`crossorigin`) gets
+ *    the pass's pool, and `render` returns only once none is still running
+ *    (`RenderTraffic.lookupsIdle`): a render worker holds at most one
+ *    main-pool client at any time (29f G2, Task 11). A cors-mode image (`crossorigin`) gets
  *    `Access-Control-Allow-Origin` set to its own request's `Origin`, with
  *    credentials allowed: still answered here, still sent nowhere. The
  *    srcset lookup and the `<img>` measurement run in an ISOLATED WORLD of
@@ -241,6 +243,7 @@ import {
   standInSvg,
   type ImageDimensionLookup,
   type ImageMeasurement,
+  type PerRenderLookup,
   type RenderImage,
   type RenderImages,
   type SrcsetMatch,
@@ -1149,7 +1152,7 @@ class RenderTraffic {
    * `imageDimensions` behind this render's dedupe and concurrency cap
    * (`perRenderLookup`, M2), or null when there are no stand-ins. Per render.
    */
-  private readonly imageLookup: ImageDimensionLookup | null;
+  private readonly imageLookup: PerRenderLookup | null;
   /**
    * The execution context of this render's isolated world in the main frame
    * (`isolatedEvaluate`), or null until it is made — and again after a
@@ -1275,6 +1278,18 @@ class RenderTraffic {
     await this.cdp.send("Fetch.enable", {
       patterns: [{ urlPattern: "*", requestStage: "Request" }],
     });
+  }
+
+  /**
+   * Resolves once none of this render's image lookups still holds or waits
+   * for a database client (`PerRenderLookup.idle`); at once when it has no
+   * lookup. Never rejects: a failed lookup already broke the render through
+   * `guard`. Awaited by `render` after `shut`, so a render never returns
+   * while a query of its own still runs (29f G2, Task 11): the worker's next
+   * write is then its only client.
+   */
+  lookupsIdle(): Promise<void> {
+    return this.imageLookup === null ? Promise.resolve() : this.imageLookup.idle();
   }
 
   /**
@@ -3147,7 +3162,17 @@ export class PageRenderer {
         await traffic.shut();
         await this.opts.testFaults?.holdAfterShut?.();
       } finally {
-        await this.release(slot, page, traffic, crashed || ranOut, closing);
+        try {
+          await this.release(slot, page, traffic, crashed || ranOut, closing);
+        } finally {
+          // After the shut no lookup is asked for (a paused image is failed on
+          // arrival), but one already asked for — running or queued behind the
+          // cap — runs on after its request was failed. The render does not
+          // return under it: one main-pool client
+          // per render worker, never a second beside the worker's next write
+          // (29f G2, Task 11). It never rejects, so it hides no error above.
+          await traffic.lookupsIdle();
+        }
       }
     }
   }
