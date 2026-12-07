@@ -95,6 +95,7 @@ import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
 import { crawls } from "../../db/schema.js";
+import { describeError } from "../../errors.js";
 import {
   completeUrls,
   frontierCounts,
@@ -566,24 +567,60 @@ export async function refuseLiveCrawl(db: Db, crawlId: string): Promise<Awaited<
 }
 
 /**
+ * How long one image-size lookup query may run (29f Task 11, fix round 1),
+ * lock waits included: a Postgres `statement_timeout`, set for the lookup's
+ * own transaction only. The query is an index probe of at most
+ * `IMAGE_LOOKUP_MAX_BATCH` URLs, so reaching this is a stalled database, not
+ * a slow one. The SERVER cancels the statement, so the transaction rolls back
+ * and the client goes back to the pool — the bound frees the client, it does
+ * not just stop waiting for it. A render waits for at most one such query
+ * after its deadline (`PerRenderLookup.idle`).
+ */
+export const IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS = 5_000;
+
+/**
  * The renderer's image-size lookup over THIS crawl's `resources` (Phase 29b,
  * ruling R5): the rows whose URL is one of `normalisedUrls` and whose size the
  * resource pass read (`width is not null` — `height` is set with it), with
  * their transferred bytes. One query per call, keyed by the table's unique
- * `(crawl_id, url)` index, so the renderer asks per image request and holds
- * nothing crawl-wide (rule 6). A failed query rejects, and the renderer lets
- * that stop the render: it is ours, not the site's.
+ * `(crawl_id, url)` index, so the renderer asks per batch of image requests
+ * and holds nothing crawl-wide (rule 6). The query runs under
+ * `statementTimeoutMs` (`IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS`; a test passes a
+ * short one). A failed query — the timeout included — rejects with a sentence
+ * naming the crawl, and the renderer lets that stop the render: it is ours,
+ * not the site's.
  */
-export function resourceImageLookup(db: Pick<Db, "execute">, crawlId: string): ImageDimensionLookup {
+export function resourceImageLookup(
+  db: Pick<Db, "transaction">,
+  crawlId: string,
+  statementTimeoutMs: number = IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS,
+): ImageDimensionLookup {
+  if (!Number.isInteger(statementTimeoutMs) || statementTimeoutMs < 1) {
+    throw new RangeError(
+      `resourceImageLookup: statementTimeoutMs must be an integer ≥ 1, got ${statementTimeoutMs}`,
+    );
+  }
   return async (normalisedUrls) => {
     const found = new Map<string, StoredImage>();
     if (normalisedUrls.length === 0) return found;
-    const res = await db.execute(sql`
-      select url, width, height, bytes
-      from resources
-      where crawl_id = ${crawlId}
-        and url = any(${sql.param([...normalisedUrls])}::text[])
-        and width is not null`);
+    let res: { rows: unknown[] };
+    try {
+      res = await db.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('statement_timeout', ${String(statementTimeoutMs)}, true)`);
+        return await tx.execute(sql`
+          select url, width, height, bytes
+          from resources
+          where crawl_id = ${crawlId}
+            and url = any(${sql.param([...normalisedUrls])}::text[])
+            and width is not null`);
+      });
+    } catch (error) {
+      throw new Error(
+        `image dimension lookup over crawl ${crawlId}'s resources failed ` +
+          `(${normalisedUrls.length} URL(s), statement timeout ${statementTimeoutMs} ms): ${describeError(error)}`,
+        { cause: error },
+      );
+    }
     for (const row of res.rows as Array<{
       url: string;
       width: number;

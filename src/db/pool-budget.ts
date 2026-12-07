@@ -68,7 +68,9 @@ export const RULES_RUN_PEAK_CLIENTS = 2;
  * Including its image-size lookups (29f Task 11): the 1k gate smoke runs read
  * 8 and 6 because every render let four lookups wait on the pool at once and
  * returned with one still running. A render now runs one at a time
- * (`IMAGE_LOOKUP_CONCURRENCY`) and returns only once none is left
+ * (`IMAGE_LOOKUP_CONCURRENCY`, the queue batched into the next query) and
+ * returns only once none is left — queued ones settled without a query at its
+ * end, the running one bounded by `IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS`
  * (test/crawl/render-pool.test.ts counts the pool's own checkouts).
  */
 export const RENDER_RUN_PEAK_CLIENTS = 4;

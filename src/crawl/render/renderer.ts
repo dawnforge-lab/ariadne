@@ -119,12 +119,16 @@
  *    same-origin: skipped as paint-only), and so does every image when
  *    `imageDimensions` is null. A lookup that rejects is OURS: it shuts the
  *    render and `render` throws, like any protocol command of ours that
- *    failed. Per render, each URL is looked up once and at most
- *    `IMAGE_LOOKUP_CONCURRENCY` lookups (one) wait on the database at a time
- *    (`perRenderLookup`), so a page that loops image requests cannot flood
- *    the pass's pool, and `render` returns only once none is still running
- *    (`RenderTraffic.lookupsIdle`): a render worker holds at most one
- *    main-pool client at any time (29f G2, Task 11). A cors-mode image (`crossorigin`) gets
+ *    failed. Per render, each URL is looked up once, ONE lookup waits on
+ *    the database at a time, and the URLs asked for meanwhile are taken
+ *    together by the next one (`perRenderLookup`), so a page that loops image
+ *    requests cannot flood the pass's pool. At the render's end the queued
+ *    lookups are settled without a query, and `render` returns only once the
+ *    one running lookup (bounded by its statement timeout) has ended, with
+ *    its failure thrown (`RenderTraffic.lookupsIdle`): a render worker holds
+ *    at most one main-pool client at any time (29f G2, Task 11). Lookups run
+ *    in the render's own async context (the paused-request listener is bound
+ *    to it). A cors-mode image (`crossorigin`) gets
  *    `Access-Control-Allow-Origin` set to its own request's `Origin`, with
  *    credentials allowed: still answered here, still sent nowhere. The
  *    srcset lookup and the `<img>` measurement run in an ISOLATED WORLD of
@@ -210,6 +214,7 @@
  * is byte-identical to the string the numbers were computed from, so an auditor
  * who disbelieves a finding can re-run the analyzer over the evidence itself.
  */
+import { AsyncResource } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
 import { createServer as createTcpServer, type AddressInfo, type Server } from "node:net";
@@ -236,6 +241,7 @@ import {
   SRCSET_LOOKUP_SCRIPT,
   checkStoredImage,
   classifyImages,
+  ImageLookupShutError,
   perRenderLookup,
   readImageMeasurement,
   readSrcsetReply,
@@ -1204,9 +1210,17 @@ class RenderTraffic {
 
   /** Wire the listeners and turn interception on. Call before the navigation. */
   async start(): Promise<void> {
-    this.cdp.on("Fetch.requestPaused", (event) => {
-      this.guard(this.onPaused(event as unknown as PausedRequest));
-    });
+    // Bound to the async context `start` runs in — the render's, and so its
+    // worker's (29f Task 11, fix round 1). Unbound, CDP events run in the
+    // context the browser connection was made in, and the image lookups they
+    // start would be the pass's, not the worker's, to anything that tracks
+    // which task holds a database client (AsyncLocalStorage).
+    this.cdp.on(
+      "Fetch.requestPaused",
+      AsyncResource.bind((event: unknown) => {
+        this.guard(this.onPaused(event as PausedRequest));
+      }),
+    );
     this.cdp.on("Network.responseReceived", (event) => {
       const e = event as unknown as { requestId: string; response: NetworkResponse };
       this.onResponse(e.requestId, e.response);
@@ -1282,14 +1296,16 @@ class RenderTraffic {
 
   /**
    * Resolves once none of this render's image lookups still holds or waits
-   * for a database client (`PerRenderLookup.idle`); at once when it has no
-   * lookup. Never rejects: a failed lookup already broke the render through
-   * `guard`. Awaited by `render` after `shut`, so a render never returns
-   * while a query of its own still runs (29f G2, Task 11): the worker's next
-   * write is then its only client.
+   * for a database client (`PerRenderLookup.idle`), with the failures of the
+   * lookups it waited for; at once, with none, when there is no lookup.
+   * Awaited by `render` after `shut`, so a render never returns while a query
+   * of its own still runs (29f G2, Task 11): the worker's next write is then
+   * its only client. A lookup that fails AFTER the shut reaches `guard` only
+   * once `render` has stopped reading `failure`, so these failures are
+   * returned for `render` to throw — never left recorded nowhere.
    */
-  lookupsIdle(): Promise<void> {
-    return this.imageLookup === null ? Promise.resolve() : this.imageLookup.idle();
+  lookupsIdle(): Promise<unknown[]> {
+    return this.imageLookup === null ? Promise.resolve([]) : this.imageLookup.idle();
   }
 
   /**
@@ -1300,6 +1316,9 @@ class RenderTraffic {
   async shut(): Promise<void> {
     this.open = false;
     this.queue.length = 0;
+    // Queued image lookups are settled without a query, later ones refused:
+    // only the one already running goes on (`lookupsIdle` waits for it).
+    this.imageLookup?.shut();
     // EVERY held request is tried, whatever the one before it did: a failure
     // to fail one is not a reason to leave the rest paused for the close to
     // let go. The errors are collected and thrown after.
@@ -1550,9 +1569,10 @@ class RenderTraffic {
     work.catch((error: unknown) => {
       if (!this.open && this.failure === null) {
         // The render ended under it and the page is going: a command that
-        // failed on a closing target is not news. Anything else after shut
-        // is still ours, and still recorded.
-        if (isTargetClosed(error)) return;
+        // failed on a closing target is not news, nor is an image lookup the
+        // shut settled without running. Anything else after shut is still
+        // ours, and still recorded.
+        if (isTargetClosed(error) || error instanceof ImageLookupShutError) return;
       }
       if (this.failure === null) {
         this.failure = error instanceof Error ? error : new Error(String(error));
@@ -2130,6 +2150,17 @@ function requestUrlOf(url: string): string {
 }
 
 /** The browser or Playwright telling us the page, context or session is gone. */
+/**
+ * The failure of the image lookup(s) a render waited for after its shut
+ * (29f Task 11, fix round 1): ours, a failed query, so it stops the render
+ * like any lookup failure. One is thrown as it is; more (not expected: after
+ * the shut at most one lookup runs) are thrown together.
+ */
+function renderLookupFailure(errors: unknown[]): unknown {
+  if (errors.length === 1) return errors[0];
+  return new AggregateError(errors, `render: ${errors.length} image dimension lookups failed after the render ended`);
+}
+
 function isTargetClosed(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /closed|detached|Target page|No target with given id|Session with given id not found/i.test(
@@ -2862,6 +2893,8 @@ export class PageRenderer {
     let deadline: RenderDeadline | null = null;
     /** The deadline ran out: the page is terminated and its context discarded. */
     let ranOut = false;
+    /** What the render body threw, kept beside an image lookup failing after the shut. */
+    let bodyThrew: { error: unknown } | null = null;
 
     try {
       // The DOCUMENT's wait is spent HERE, after the page and its
@@ -3148,6 +3181,9 @@ export class PageRenderer {
         a11y,
         ...trafficEvidence,
       };
+    } catch (error) {
+      bodyThrew = { error };
+      throw error;
     } finally {
       // Shut FIRST — every queued request failed, every later one failed on
       // arrival — and only then close the page, so nothing the page asks for
@@ -3158,21 +3194,41 @@ export class PageRenderer {
       // deadline ran out has its context discarded with the page, as a
       // crashed one does (`release`).
       deadline?.clear();
+      let lookupErrors: unknown[] = [];
+      /** What the shut or the release threw: as before, it is what this render throws. */
+      let cleanupThrew: { error: unknown } | null = null;
       try {
-        await traffic.shut();
-        await this.opts.testFaults?.holdAfterShut?.();
-      } finally {
         try {
-          await this.release(slot, page, traffic, crashed || ranOut, closing);
+          await traffic.shut();
+          await this.opts.testFaults?.holdAfterShut?.();
         } finally {
-          // After the shut no lookup is asked for (a paused image is failed on
-          // arrival), but one already asked for — running or queued behind the
-          // cap — runs on after its request was failed. The render does not
-          // return under it: one main-pool client
-          // per render worker, never a second beside the worker's next write
-          // (29f G2, Task 11). It never rejects, so it hides no error above.
-          await traffic.lookupsIdle();
+          try {
+            await this.release(slot, page, traffic, crashed || ranOut, closing);
+          } finally {
+            // The shut settled every queued lookup without a query; at most
+            // the one already running goes on, bounded by its statement
+            // timeout. The render does not return under it: one main-pool
+            // client per render worker, never a second beside the worker's
+            // next write (29f G2, Task 11). Its failure is thrown below,
+            // never dropped.
+            lookupErrors = await traffic.lookupsIdle();
+          }
         }
+      } catch (error) {
+        cleanupThrew = { error };
+      }
+      if (lookupErrors.length === 0) {
+        if (cleanupThrew !== null) throw cleanupThrew.error;
+      } else {
+        // Every failure surfaces: what the body or the cleanup threw, and the
+        // lookup that failed after the shut.
+        const earlier = [bodyThrew, cleanupThrew].flatMap((t) => (t === null ? [] : [t.error]));
+        const after = renderLookupFailure(lookupErrors);
+        if (earlier.length === 0) throw after;
+        throw new AggregateError(
+          [...earlier, after],
+          "render: the render failed, and an image dimension lookup failed after it ended",
+        );
       }
     }
   }
