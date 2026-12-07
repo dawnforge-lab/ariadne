@@ -840,6 +840,8 @@ export async function runRenderPass(
 
   /** What stopped the pass, if anything did; thrown once the renderer is closed. */
   let passError: { error: unknown } | null = null;
+  /** Set once this pass's relaunch count is on the crawl (the failed-relaunch write carries it). */
+  let relaunchesRecorded = false;
   try {
     // The browser is up: clear a reason and a relaunch count an earlier pass
     // left, so both columns always describe this pass, however it ends.
@@ -912,6 +914,7 @@ export async function runRenderPass(
               renderRelaunches: renderer.relaunches,
             })
             .where(eq(crawls.id, crawlId));
+          relaunchesRecorded = true;
         } catch (writeError) {
           throw new AggregateError(
             [error, writeError],
@@ -960,11 +963,23 @@ export async function runRenderPass(
     }
   }
   if (passError !== null) {
-    const after = [closeError, releaseError].flatMap((e) => (e === null ? [] : [e.error]));
+    // A PASS THAT RELAUNCHED AND THEN FAILED FOR ANOTHER REASON still records
+    // its relaunches (29f final review): the column was set to 0 when the pass
+    // started, and step 4 below is not reached. A failed write joins the pass's
+    // error; it is never dropped.
+    let countError: { error: unknown } | null = null;
+    if (renderer.relaunches > 0 && !relaunchesRecorded) {
+      try {
+        await db.update(crawls).set({ renderRelaunches: renderer.relaunches }).where(eq(crawls.id, crawlId));
+      } catch (error) {
+        countError = { error };
+      }
+    }
+    const after = [closeError, releaseError, countError].flatMap((e) => (e === null ? [] : [e.error]));
     if (after.length === 0) throw passError.error;
     throw new AggregateError(
       [passError.error, ...after],
-      "runRenderPass: the pass failed, and closing the render browser or releasing its leases failed too",
+      "runRenderPass: the pass failed, and closing the render browser, releasing its leases or recording its relaunch count failed too",
     );
   }
   if (releaseError !== null) {

@@ -3096,8 +3096,9 @@ finished before it) may still run, so that its page is recorded honestly; if it 
 its failure joins the pass's error. A pass stopped by something else (a defect of ours)
 does not write the relaunch sentence, even when such a relaunch fails after it; the
 failures are reported together. Each pass sets `relaunches` to 0 when it starts (or
-fails to launch) and to its own count when it ends or stops on a failed relaunch, so
-the value never carries an earlier pass's count; a pass stopped by anything else reads 0. A pass whose
+fails to launch) and to its own count when it ends or stops, whatever stopped it, so
+the value never carries an earlier pass's count; if recording that count fails, the
+failure joins the pass's error. A pass whose
 renders all finished but whose browser will not close at the end keeps its rows and
 counts, and fails. A browser whose close times out is killed (its process is ended),
 so a stuck browser does not outlive the pass — except a browser whose process id could

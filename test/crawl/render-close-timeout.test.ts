@@ -42,6 +42,7 @@ import { runRenderPass } from "../../src/crawl/render/run-render.js";
 import { RENDER_PASS_EVIDENCE, renderMetrics } from "../../src/rules/metric/render-metrics.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
+import { recordingDb } from "../helpers/recording-db.js";
 
 /** A hung close must fail the test, not hang the suite. */
 const TEST_TIMEOUT_MS = 60_000;
@@ -655,6 +656,81 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
         renderLaunchError: null,
         renderPassCount: 0,
       });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  /**
+   * A pass that relaunched once and then stopped on a worker failure that is
+   * not a relaunch failure (29f final review). Concurrency 1, two pages: the
+   * first page's close hangs (one relaunch); the second page's first request
+   * release fails after it.
+   */
+  function relaunchThenFail(broken: Error): RenderTestFaults {
+    let pageCloses = 0;
+    let armed = true;
+    return {
+      hangClose: (what) => what === "page" && ++pageCloses === 1,
+      failRelease: () => {
+        if (pageCloses === 0 || !armed) return null;
+        armed = false;
+        return broken;
+      },
+    };
+  }
+
+  it(
+    "a pass that relaunched and then failed for another reason records its relaunches",
+    async () => {
+      const crawlId = await newCrawl(["/static/1", "/static/2"]);
+      const broken = new Error("injected: Fetch.continueRequest refused after a relaunch");
+      const error = await runRenderPass(
+        db,
+        crawlId,
+        passConfig(relaunchThenFail(broken), { renderConcurrency: 1 }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBe(broken);
+      // Not the relaunch sentence: the relaunch succeeded; something else stopped the pass.
+      expect(await crawlRow(crawlId)).toEqual({
+        renderRelaunches: 1,
+        renderLaunchError: null,
+        renderPassCount: 0,
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a relaunch count that cannot be recorded on a failed pass joins the pass's error",
+    async () => {
+      const crawlId = await newCrawl(["/static/1", "/static/2"]);
+      const broken = new Error("injected: Fetch.continueRequest refused after a relaunch");
+      const refused = new Error("injected: the relaunch-count write is refused");
+      const rigged = recordingDb(db, (text) => {
+        if (/^update "crawls" set "render_relaunches" = \$1 where/.test(text)) throw refused;
+      });
+      const error = await runRenderPass(
+        rigged,
+        crawlId,
+        passConfig(relaunchThenFail(broken), { renderConcurrency: 1 }),
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(AggregateError);
+      const aggregate = error as AggregateError;
+      expect(aggregate.message).toBe(
+        "runRenderPass: the pass failed, and closing the render browser, releasing its leases or recording its relaunch count failed too",
+      );
+      expect(aggregate.errors).toHaveLength(2);
+      expect(aggregate.errors[0]).toBe(broken);
+      expect((aggregate.errors[1] as Error).cause).toBe(refused);
+      expect((await crawlRow(crawlId)).renderRelaunches).toBe(0);
     },
     TEST_TIMEOUT_MS,
   );
