@@ -2149,7 +2149,6 @@ function requestUrlOf(url: string): string {
   return parsed.href;
 }
 
-/** The browser or Playwright telling us the page, context or session is gone. */
 /**
  * The failure of the image lookup(s) a render waited for after its shut
  * (29f Task 11, fix round 1): ours, a failed query, so it stops the render
@@ -2161,6 +2160,7 @@ function renderLookupFailure(errors: unknown[]): unknown {
   return new AggregateError(errors, `render: ${errors.length} image dimension lookups failed after the render ended`);
 }
 
+/** The browser or Playwright telling us the page, context or session is gone. */
 function isTargetClosed(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /closed|detached|Target page|No target with given id|Session with given id not found/i.test(

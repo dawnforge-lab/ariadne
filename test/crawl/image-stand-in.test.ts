@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import {
   IMAGE_LOOKUP_CONCURRENCY,
   IMAGE_LOOKUP_MAX_BATCH,
+  IMAGE_LOOKUP_MAX_URLS_PER_RENDER,
   IMAGES_MEASURE_SCRIPT,
   ImageLookupShutError,
   MAX_RENDER_IMAGES,
@@ -346,6 +347,50 @@ describe("perRenderLookup (M2; 29f G2 Task 11)", () => {
     await expect(asked).rejects.toBe(failure);
     // Nothing asked: idle at once, with nothing.
     expect(await perRenderLookup(m.lookup).idle()).toEqual([]);
+  });
+
+  it(`looks up at most IMAGE_LOOKUP_MAX_URLS_PER_RENDER (${IMAGE_LOOKUP_MAX_URLS_PER_RENDER}) distinct URLs; past it, no size and no query`, async () => {
+    expect(IMAGE_LOOKUP_MAX_URLS_PER_RENDER).toBe(2_000);
+    const m = manualLookup();
+    const capped = perRenderLookup(m.lookup, 3);
+    const first = capped(["a", "b", "c"]);
+    // Past the cap: answered at once with no stored size, never sent.
+    expect((await capped(["d", "e"])).size).toBe(0);
+    // A URL already within the cap still shares its answer.
+    const again = capped(["a", "d"]);
+    await m.releaseAll();
+    expect((await first).size).toBe(3);
+    expect([...(await again).keys()]).toEqual(["a"]);
+    expect(m.calls.flat()).toEqual(["a", "b", "c"]);
+    expect(() => perRenderLookup(m.lookup, 0)).toThrow("maxUrls must be an integer ≥ 1, got 0");
+  });
+
+  it("idle reports the call that ran across the shut even when it failed before idle was asked", async () => {
+    const m = manualLookup();
+    const lookup = perRenderLookup(m.lookup);
+    const asked = lookup(["u"]);
+    await m.tick();
+    lookup.shut();
+    const failure = new Error("failed between the shut and idle");
+    m.pending.shift()!.reject(failure);
+    await expect(asked).rejects.toBe(failure);
+    // Settled already: idle still owes the render this failure.
+    expect(await lookup.idle()).toEqual([failure]);
+  });
+
+  it("a failed call ends the queries: what queued behind it, and later asks, get its error unsent", async () => {
+    const m = manualLookup();
+    const lookup = perRenderLookup(m.lookup);
+    const first = lookup(["u1"]);
+    const queued = lookup(["u2"]);
+    await m.tick();
+    const failure = new Error("db down");
+    m.pending.shift()!.reject(failure);
+    await expect(first).rejects.toBe(failure);
+    await expect(queued).rejects.toBe(failure);
+    await expect(lookup(["u3"])).rejects.toBe(failure);
+    expect(m.calls).toEqual([["u1"]]);
+    expect(await lookup.idle()).toEqual([]);
   });
 
   it("passes a rejection through to every caller of that URL: it is ours", async () => {

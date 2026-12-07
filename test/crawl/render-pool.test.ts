@@ -36,7 +36,11 @@ import { crawls, pages, resources } from "../../src/db/schema.js";
 import { completeUrls, enqueueUrls } from "../../src/crawl/frontier.js";
 import { normalizeUrl } from "../../src/crawl/parse/url-utils.js";
 import { PageRenderer } from "../../src/crawl/render/renderer.js";
-import type { ImageDimensionLookup } from "../../src/crawl/render/image-stand-in.js";
+import {
+  IMAGE_LOOKUP_MAX_URLS_PER_RENDER,
+  type ImageDimensionLookup,
+  type StoredImage,
+} from "../../src/crawl/render/image-stand-in.js";
 import { resourceImageLookup, runRenderPass } from "../../src/crawl/render/run-render.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
@@ -47,8 +51,12 @@ const SETTLE_MS = 300;
 const IMAGES_PER_PAGE = 8;
 const PAGE_COUNT = 6;
 const RENDER_CONCURRENCY = 2;
-/** `/flood`: image requests a page makes from script, each a lookup the render must not drain one by one. */
-const FLOOD_IMAGES = 3_000;
+/** `/flood`: image requests a page makes from script, under the lookup cap: the shut must settle what queued. */
+const FLOOD_IMAGES = 1_500;
+/** `/cap`: script image requests past the per-render lookup cap, before the late `<img>`. */
+const CAP_FLOOD_IMAGES = IMAGE_LOOKUP_MAX_URLS_PER_RENDER + 50;
+/** `/cap`: `<img>` elements inserted once every flood request was answered: all past the cap. */
+const LATE_IMAGES = 5;
 /** The render deadline the bounded tests hold a render to. */
 const DEADLINE_MS = 4_000;
 
@@ -84,6 +92,20 @@ async function startSite(): Promise<Site> {
       return html(
         `<!doctype html><html lang="en"><head><title>Gallery ${n}</title></head>` +
           `<body><p>gallery ${n}</p>${images}</body></html>`,
+      );
+    }
+    if (path === "/cap") {
+      // Every flood request settles (each is answered or aborted) before the
+      // late images exist, so they are asked for after the whole flood.
+      return html(
+        `<!doctype html><html lang="en"><head><title>Cap</title></head><body><p>cap</p>` +
+          `<script>var left = ${CAP_FLOOD_IMAGES};` +
+          `function done() { if (--left === 0) { for (var j = 0; j < ${LATE_IMAGES}; j++) {` +
+          `var img = document.createElement("img"); img.src = "/late-" + j + ".png"; img.alt = "late";` +
+          `img.width = 100; img.height = 100; document.body.appendChild(img); } } }` +
+          `for (var i = 0; i < ${CAP_FLOOD_IMAGES}; i++) {` +
+          `var im = new Image(); im.onload = done; im.onerror = done; im.src = "/c.png?" + i; }</script>` +
+          `</body></html>`,
       );
     }
     if (path === "/flood") {
@@ -130,8 +152,13 @@ async function exactPeakOf(db: Db, work: () => Promise<void>): Promise<number> {
   return peak;
 }
 
-/** A renderer on the test site, held to `DEADLINE_MS`; closed by the caller. */
-function launch(site: Site, imageDimensions: ImageDimensionLookup, holdAfterShut?: () => Promise<void>) {
+/** A renderer on the test site, held to `deadlineMs` (`DEADLINE_MS`); closed by the caller. */
+function launch(
+  site: Site,
+  imageDimensions: ImageDimensionLookup,
+  holdAfterShut?: () => Promise<void>,
+  timing: { settleMs: number; deadlineMs: number } = { settleMs: SETTLE_MS, deadlineMs: DEADLINE_MS },
+) {
   return PageRenderer.launch({
     origin: site.base,
     htmlDir: null,
@@ -139,13 +166,36 @@ function launch(site: Site, imageDimensions: ImageDimensionLookup, holdAfterShut
     accessibility: false,
     userAgent: "AriadneBot/0.1 (render pool test)",
     perHostDelayMs: 0,
-    settleMs: SETTLE_MS,
+    settleMs: timing.settleMs,
     allowPrivate: true,
     testFaults: {
-      pageDeadlineMs: DEADLINE_MS,
+      pageDeadlineMs: timing.deadlineMs,
       ...(holdAfterShut === undefined ? {} : { holdAfterShut }),
     },
   });
+}
+
+/** A promise and the function that resolves it: a gate a test opens at the shut. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
+}
+
+/** `render` must reject with exactly `message` — one error, not an AggregateError of several. */
+async function expectOnlyError(rendering: Promise<unknown>, message: RegExp | string): Promise<void> {
+  let thrown: unknown = null;
+  try {
+    await rendering;
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown, "the render resolved: the lookup's failure was dropped").toBeInstanceOf(Error);
+  expect(thrown).not.toBeInstanceOf(AggregateError);
+  if (typeof message === "string") expect((thrown as Error).message).toBe(message);
+  else expect((thrown as Error).message).toMatch(message);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -291,32 +341,71 @@ describe("a render pass's main-pool clients (29f G2)", () => {
   );
 
   it(
-    `a page queuing ${FLOOD_IMAGES} lookups: no query after the shut, and the render ends within its deadline plus one query`,
+    `a page queuing ${FLOOD_IMAGES} lookups: the shut settles the queue unsent, and the render ends within its deadline plus one query`,
     async () => {
-      const LOOKUP_MS = 150;
-      let calls = 0;
+      // The first call answers after the page's requests have queued behind
+      // it; the second (a batch) runs across the shut, so the rest of the
+      // queue can only be settled by the shut, never drained.
+      const FIRST_MS = 300;
+      const shut = gate();
+      const batches: number[] = [];
       let callsAtShut: number | null = null;
-      let urlsAsked = 0;
       const lookup: ImageDimensionLookup = async (urls) => {
-        calls += 1;
-        urlsAsked += urls.length;
-        await sleep(LOOKUP_MS);
+        batches.push(urls.length);
+        if (batches.length === 1) await sleep(FIRST_MS);
+        else await shut.opened;
         return new Map();
       };
       const renderer = await launch(site, lookup, async () => {
-        callsAtShut = calls;
+        callsAtShut = batches.length;
+        shut.open();
       });
       try {
         const started = Date.now();
         const result = await renderer.render(`${site.base}/flood`);
         const elapsed = Date.now() - started;
         expect(result.error).toBeNull();
-        expect(callsAtShut).not.toBeNull();
-        // The one running at the shut may finish; no other query starts after it.
-        expect(calls - callsAtShut!).toBe(0);
-        // Batched: far fewer queries than images asked for.
-        expect(urlsAsked).toBeGreaterThan(calls);
-        expect(elapsed).toBeLessThan(DEADLINE_MS + LOOKUP_MS + 2_000);
+        // Two queries: the first, then one batch of what queued behind it.
+        expect(batches.length).toBe(2);
+        expect(batches[1]!).toBeGreaterThan(1);
+        // None after the shut, and the rest of the page's URLs never sent.
+        expect(callsAtShut).toBe(2);
+        const urlsAsked = batches.reduce((a, b) => a + b, 0);
+        expect(urlsAsked).toBeLessThan(FLOOD_IMAGES);
+        expect(elapsed).toBeLessThan(DEADLINE_MS + FIRST_MS + 2_000);
+      } finally {
+        await renderer.close();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    `a page past the lookup cap: at most ${IMAGE_LOOKUP_MAX_URLS_PER_RENDER} URLs looked up, and the <img> past it counted noDimensions`,
+    async () => {
+      const asked = new Set<string>();
+      const lookup: ImageDimensionLookup = async (urls) => {
+        for (const url of urls) asked.add(url);
+        // Every late image HAS a stored size: only the cap can keep it from a stand-in.
+        const found = new Map<string, StoredImage>();
+        for (const url of urls) if (url.includes("/late-")) found.set(url, { width: 400, height: 400, bytes: 1 });
+        return found;
+      };
+      // Long enough for every flood request to settle before the page is measured.
+      const renderer = await launch(site, lookup, undefined, { settleMs: 3_000, deadlineMs: 20_000 });
+      try {
+        const result = await renderer.render(`${site.base}/cap`);
+        expect(result.error).toBeNull();
+        expect(asked.size).toBe(IMAGE_LOOKUP_MAX_URLS_PER_RENDER);
+        expect([...asked].some((url) => url.includes("/late-"))).toBe(false);
+        // Never guessed, never dropped: each late <img> is in the evidence as size-unknown.
+        expect(result.images).toMatchObject({
+          total: LATE_IMAGES,
+          examined: LATE_IMAGES,
+          measured: 0,
+          noDimensions: LATE_IMAGES,
+          standIns: 0,
+        });
       } finally {
         await renderer.close();
       }
@@ -327,26 +416,24 @@ describe("a render pass's main-pool clients (29f G2)", () => {
   it(
     "a lookup that fails after the render ended is thrown by the render, not dropped",
     async () => {
-      const LOOKUP_MS = SETTLE_MS + 300;
-      let thrownAt: number | null = null;
+      // The one lookup waits for the shut, then fails: the failure exists only
+      // after the render's body is over, whatever the machine's load.
+      const shut = gate();
+      let calls = 0;
       const lookup: ImageDimensionLookup = async () => {
-        await sleep(LOOKUP_MS);
-        thrownAt = Date.now();
+        calls += 1;
+        await shut.opened;
         throw new Error("the lookup's database went away after the render ended");
       };
-      let shutAt: number | null = null;
       const renderer = await launch(site, lookup, async () => {
-        shutAt = Date.now();
+        shut.open();
       });
       try {
-        await expect(renderer.render(`${site.base}/gallery/1`)).rejects.toThrow(
+        await expectOnlyError(
+          renderer.render(`${site.base}/gallery/1`),
           "the lookup's database went away after the render ended",
         );
-        // The failure came after the shut: the case where nothing but the
-        // render's wait for its lookups would still see it.
-        expect(shutAt).not.toBeNull();
-        expect(thrownAt).not.toBeNull();
-        expect(thrownAt!).toBeGreaterThanOrEqual(shutAt!);
+        expect(calls).toBe(1);
       } finally {
         await renderer.close();
       }
@@ -377,12 +464,26 @@ describe("a render pass's main-pool clients (29f G2)", () => {
         hangingUrl.searchParams.set("options", `-c search_path=${schema},public`);
         const hanging = createDb(hangingUrl.toString());
         const TIMEOUT_MS = 1_000;
-        const renderer = await launch(site, resourceImageLookup(hanging, "crawl_none", TIMEOUT_MS));
+        const query = resourceImageLookup(hanging, "crawl_none", TIMEOUT_MS);
+        // The first call reaches the hanging query only at the shut: it is the
+        // one running across it, whatever the machine's load.
+        const shut = gate();
+        let calls = 0;
+        const lookup: ImageDimensionLookup = async (urls) => {
+          calls += 1;
+          await shut.opened;
+          return await query(urls);
+        };
+        const renderer = await launch(site, lookup, async () => {
+          shut.open();
+        });
         try {
           const started = Date.now();
-          await expect(renderer.render(`${site.base}/gallery/2`)).rejects.toThrow(
-            /image dimension lookup over crawl crawl_none's resources failed .*statement timeout 1000 ms.*canceling statement due to statement timeout/,
+          await expectOnlyError(
+            renderer.render(`${site.base}/gallery/2`),
+            /^image dimension lookup over crawl crawl_none's resources failed .*statement timeout 1000 ms.*canceling statement due to statement timeout/,
           );
+          expect(calls).toBe(1);
           expect(Date.now() - started).toBeLessThan(DEADLINE_MS + TIMEOUT_MS + 2_000);
           // The server cancelled the statement and the client went back to the pool.
           expect(hanging.$pool.totalCount - hanging.$pool.idleCount).toBe(0);
