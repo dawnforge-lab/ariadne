@@ -255,8 +255,9 @@ The deploy-facing text is in `docs/deploy.md` ("Upgrading to 29f").
 
 ## 9. Open items
 
-- **Crawl lanes cost:** §3.1 shows up to 7.8 % slower 50k crawls, within this machine's noise. If
-  it matters, raising `CRAWL_DB_LANES` raises the worker budget's per-job figure with it.
+- **Crawl lanes cost:** §3.1 measures 50k crawls about 6 % slower with the lanes (6.3 % on the
+  lane runs' mean, 7.8 % gate against 29e's gate runs), consistently. If it matters, raising
+  `CRAWL_DB_LANES` raises the worker budget's per-job figure with it.
 - **Shared-table judgement:** a 50k judgement on a 152k-row table took 502.6 s against 387.8 s, mostly
   `content.near-duplicate` (§4). Recorded, not gated.
 - **Link derivations** read 70.6 s at 50k, over the 60 s warning (as in 29e).
@@ -294,3 +295,15 @@ got stricter, and the re-run's exact peaks (4 / 3 / 2) already sit within the la
   RULES_DB_LANES)`, so the worker's boot budget follows the lanes. The value is unchanged (4).
 - This record: the crawl-lane cost (§3.1), the pool-peak rule (§3), the connection count in the
   upgrade note (§8) and the +2 ruling (§7).
+
+**At the finish** (before the PR), two full-suite runs each failed one test; both were test bugs:
+- `4ed9b3e` (owner: "fix the test here"): `loop-resume-staging` looked its crawl up by site URL
+  across the shared dev database, and a leftover crawl of 2026-11-24 sat on the same recycled
+  port. The site now records the crawls already on its address and the lookup excludes them. The
+  same lookup shape remains in `list-mode.test.ts` and `scope-admission.test.ts` (not changed).
+- `f5f734f`: the test-only `RenderTestFaults.closeTimeoutMs` (200 ms) shortened real closes too,
+  so under a loaded suite a relaunch's real `browser.close()` (202–353 ms) timed out and failed
+  the relaunch before the cap. It now bounds only a close `hangClose` hung; production is
+  unchanged. Reproduced under CPU load 3/3 before, 3/3 green after; a new test pins it.
+- `npx tsc --noEmit` clean; full `npm test` on `f5f734f`: 234 files, 5,720 tests passed, exit 0.
+  §9's crawl-lane line was aligned with §3.1 (it still said "within noise").
