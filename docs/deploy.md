@@ -30,9 +30,24 @@ A worker with `ARIADNE_WORKER_CONCURRENCY` above 1 holds more live memory and ne
 
 Common: `ARIADNE_HEAP_MB` (see Heap cap), `DATABASE_URL` (Postgres 16+), `ARIADNE_CREDENTIALS_KEY` (`<id>:<base64 of 32 bytes>`), `ARIADNE_ALLOWED_DOMAINS` (comma-separated; empty refuses every crawl), optional `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`, `ARIADNE_METRICS_TOKEN` (must differ from the API token; unset means `/metrics` is 404).
 
+Every process (API, worker, MCP): `ARIADNE_DB_POOL_MAX` (default 14), the size of its main Postgres connection pool. Beside it, each process holds a dedicated heartbeat (liveness) connection, so a saturated main pool cannot make a live process look dead, and every API and worker process also opens the scheduler's own session (see The scheduler). So an API or worker process opens up to `ARIADNE_DB_POOL_MAX` + 2 connections and a stdio MCP process up to `ARIADNE_DB_POOL_MAX` + 1: size Postgres `max_connections` for the sum. A bad value is a boot error.
+
+**The boot pool budget (Phase 29f).** An API or worker process refuses to start when the runs it may hold at once cannot fit its main pool. Each run is counted at its cap, which holds by construction: every run is given a fixed number of main-pool connections (its *lanes*) and its statements wait their turn for one, however much work it has in flight — a crawl 4, a render pass one per render worker (4), a rules run 2. A worker job is a crawl, then its render and its rules, one after another, so it never holds more than 4. 2 clients stay free (an HTTP read and the reaper). Code in a run that holds a connection and asks for a second fails loudly (`<run>: a query asked for a second database connection while this run's same task already holds one`) instead of waiting on itself. The stdio MCP server is not checked (a plan ruling: the design names the API and the worker only):
+
+- API: `ARIADNE_API_MAX_RUNS` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`. The defaults fit exactly: 3 × 4 + 2 = 14.
+- Worker: `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`. Concurrency 1 needs 6, 2 needs 10, 3 needs 14.
+
+The refusal names both variables and the sum, e.g. `ariadne worker: cannot start — ARIADNE_WORKER_CONCURRENCY (4) × 4 clients per run + 2 reserved = 18 exceeds ARIADNE_DB_POOL_MAX (14)`.
+
+**Upgrading to 29f:** a worker running at `ARIADNE_WORKER_CONCURRENCY` 4 or more, or an API at `ARIADNE_API_MAX_RUNS` 4 or more, no longer boots under the default pool of 14. Before rolling, set `ARIADNE_DB_POOL_MAX` to at least that setting × 4 + 2 (concurrency 4 needs 18), and size Postgres `max_connections` for the larger pools.
+
+Each process's `/metrics` (API and worker) carries its main pool as `ariadne_db_pool_total`, `ariadne_db_pool_idle` and `ariadne_db_pool_waiting` (connections open, idle, and queries waiting for one; label `role` only). A `waiting` above 0 that does not fall back is a pool too small for the load; the stdio MCP server serves no `/metrics`.
+
 API: `ARIADNE_API_TOKEN` (at least 16 characters), `ARIADNE_API_HOST=0.0.0.0` (the default 127.0.0.1 is unreachable from outside a container), `ARIADNE_API_PORT`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`. The API runs no crawls; it accepts and answers, and runs a reaper.
 
-Worker: `ARIADNE_WORKER_HTTP_PORT`, `ARIADNE_WORKER_CONCURRENCY` (default 1), `ARIADNE_TENANT_MAX_RUNNING`. Scale workers by running more containers.
+API and stdio MCP: `crawl_rules` and `crawl_render` run synchronously in the process that took the call, and two caps bound them (Phase 29f). `ARIADNE_API_MAX_RUNS` (default 3) is how many such passes one process runs at once; one more is refused `SERVER_BUSY` (503) before anything is started. `ARIADNE_TENANT_MAX_API_RUNS` (default 1) is how many one tenant may have running at once across every API process over the database (a crashed process's pass does not count); one more is refused `TENANT_BUSY` (429) and nothing is written. Both refusals carry `Retry-After: 30` and `retryAfterSeconds: 30`. A pass holds up to 4 main-pool connections while it runs, so `api:serve` refuses to start unless `ARIADNE_API_MAX_RUNS` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX` (see the boot pool budget above). A bad value of either is a boot error.
+
+Worker: `ARIADNE_WORKER_HTTP_PORT`, `ARIADNE_WORKER_CONCURRENCY` (default 1), `ARIADNE_TENANT_MAX_RUNNING`. A worker refuses to start unless `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX` (4 clients per job at its peak, 2 reserved; see the boot pool budget above): concurrency 4 or more needs `ARIADNE_DB_POOL_MAX` raised. Scale workers by running more containers.
 
 `ARIADNE_ALLOWED_DOMAINS` must be IDENTICAL on the API and on every worker. A worker whose list lacks a crawl's host pauses that crawl `not_allowed`, by design (Ruling R16): the allowlist is enforced where the fetching happens.
 

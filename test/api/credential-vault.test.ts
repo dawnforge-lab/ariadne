@@ -30,7 +30,7 @@ import {
 } from "../../src/crawl/credential-vault.js";
 import type { CrawlCredentials } from "../../src/crawl/credentials.js";
 import { LOCAL_TENANT, parseTenant } from "../../src/tenant.js";
-import { otherKey, TEST_CREDENTIAL_KEY, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { otherKey, SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEY, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 const TOKEN = "test-token-credential-vault-0123456789";
@@ -594,7 +594,7 @@ describe("the service writes and reads through the vault", () => {
         allowedDomains: ["127.0.0.1"],
         crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
         token: TOKEN,
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         afterConfigWrite: (phase) => seam(phase),
         log: (line) => serverLog.push(line),
       },

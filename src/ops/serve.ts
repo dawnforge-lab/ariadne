@@ -13,6 +13,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { checkBearer } from "../api/auth.js";
 import type { Db } from "../db/client.js";
+import { detailOf } from "../errors.js";
 import { healthz, readyz } from "./health.js";
 import { METRICS_CONTENT_TYPE, renderMetrics } from "./metrics.js";
 
@@ -82,7 +83,7 @@ export async function serveOps(req: IncomingMessage, res: ServerResponse, opts: 
       res.writeHead(200, { "content-type": METRICS_CONTENT_TYPE });
       res.end(text);
     } catch (error) {
-      opts.log(`ops: /metrics failed — ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      opts.log(`ops: /metrics failed — ${detailOf(error)}`);
       sendJson(res, 500, { error: "metrics unavailable" });
     }
     return true;

@@ -78,6 +78,7 @@ import {
   runRenderPass,
 } from "../../src/crawl/render/run-render.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { recordingDb } from "../helpers/recording-db.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 function databaseUrl(): string {
@@ -1950,6 +1951,15 @@ describe("runRenderPass", () => {
     expect(RENDER_PASS_DEFAULTS.renderConcurrency).toBe(4);
   });
 
+  it("refuses more render workers than the boot pool budget counts a pass at (29f G2)", async () => {
+    // Before any read or write: the crawl id need not exist.
+    await expect(runRenderPass(db, "crawl_none", passConfig({ renderConcurrency: 5 }))).rejects.toThrow(
+      new RangeError(
+        "runRenderPass: renderConcurrency 5 exceeds RENDER_RUN_PEAK_CLIENTS (4), the render pass's share of the boot pool budget",
+      ),
+    );
+  });
+
   it("refuses to run while the crawl is still live", async () => {
     const crawlId = await newCrawl(["/csr"]);
     // A URL the crawl has not reached yet, leased by the worker still crawling.
@@ -2100,16 +2110,11 @@ describe("runRenderPass", () => {
       const crawlId = await newCrawl(["/csr"]);
       const raw = new Error("no browser");
       const spy = vi.spyOn(PageRenderer, "launch").mockRejectedValueOnce(raw);
-      const failing = {
-        update: () => {
-          throw new Error("db down");
-        },
-      } as unknown as Db;
-      // selection runs on the real db inside a transaction, so wrap only the
-      // post-selection update: proxy `update`, delegate everything else.
-      const proxy = new Proxy(db, {
-        get: (target, prop, receiver) =>
-          prop === "update" ? failing.update : Reflect.get(target, prop, receiver),
+      // Selection runs inside a transaction, so refuse only the updates run
+      // outside one — the record of the launch failure — at the main pool the
+      // pass's laned Db delegates to (src/db/lanes.ts).
+      const proxy = recordingDb(db, (text, site) => {
+        if (site === "pool" && /^\s*update\b/i.test(text)) throw new Error("db down");
       });
       try {
         const err = await runRenderPass(proxy, crawlId, passConfig()).then(

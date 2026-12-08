@@ -1,5 +1,8 @@
 import { and, asc, eq, gt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
+import { withLanes } from "../db/lanes.js";
+import { RULES_DB_LANES } from "../db/pool-budget.js";
+import { MAINTAINED_TABLES, assertCanMaintain, type MaintainedTable } from "../db/maintenance.js";
 import { crawls, issues, metrics, pages } from "../db/schema.js";
 import { deriveClickDepth } from "./derive/click-depth.js";
 import { deriveLinkCounts } from "./derive/link-counts.js";
@@ -134,6 +137,9 @@ const foregroundDerivations: readonly Derivation[] = [
   deriveSitemapHreflang,
 ];
 
+/** The tables the mid-run ANALYZE refreshes (the ones this run's derivations just wrote). */
+const MID_RUN_ANALYZE: readonly MaintainedTable[] = ["url_params", "structured_data", "hreflang"];
+
 /**
  * THE CHAIN'S CLOSING VACUUM (29e, owner rulings at the gate): `VACUUM (ANALYZE,
  * PARALLEL 0) pages`, the last step of `BACKGROUND_CHAIN`.
@@ -192,6 +198,10 @@ const foregroundDerivations: readonly Derivation[] = [
  * fails the run (hard rule 7).
  */
 export async function vacuumPages(db: Db, _crawlId: string): Promise<Record<string, number>> {
+  // PG16 skips a table the role may not maintain with a WARNING, not an error:
+  // re-check right before the statement, so a role that lost ownership since
+  // boot fails the run instead of silently leaving `pages` unanalysed (29f G1).
+  await assertCanMaintain(db, ["pages"]);
   await db.execute(sql`VACUUM (ANALYZE, PARALLEL 0) pages`);
   return {};
 }
@@ -303,12 +313,15 @@ function withCause(error: unknown): string {
  * `seams` is for tests only (`RunSeams`); every production caller omits it.
  */
 export async function runRules(
-  db: Db,
+  mainDb: Db,
   crawlId: string,
   registry: Registry,
   opts: RunOptions = {},
   seams: RunSeams = {},
 ): Promise<RunSummary> {
+  // THE RUN'S LANES (29f G2): the page pass, the foreground and the background
+  // chain share `RULES_DB_LANES` main-pool clients (src/db/lanes.ts).
+  const db = withLanes(mainDb, RULES_DB_LANES, `rules run of ${crawlId}`);
   // A crawl id nothing knows selects no pages, and a run over no pages looks
   // exactly like a clean site: zero findings, no error. Ask the `crawls` table
   // first so a typo or a deleted crawl is an error rather than a green report
@@ -405,10 +418,7 @@ export async function runRules(
   //
   // Loud by construction: no catch, so a failed ANALYZE aborts the run rather
   // than leaving it to judge the site on whatever plan it gets (hard rule 7).
-  await db.execute(
-    sql`ANALYZE pages, links, sitemap_urls, url_params, hreflang, issues, structured_data,
-                sitemap_hreflang, render_a11y`,
-  );
+  await db.execute(sql`ANALYZE ${sql.join(MAINTAINED_TABLES.map((t) => sql.identifier(t)), sql`, `)}`);
 
   // THIS CRAWL'S JUDGEMENT IS RECOMPUTED, NOT ACCUMULATED. Every issue row the
   // crawl has is deleted here, before the first rule writes one.
@@ -645,7 +655,7 @@ export async function runRules(
     // Same idiom as above and for the same reason: no catch, because a plan
     // built on statistics that describe an empty table is a slow query and never
     // an error (hard rule 7).
-    await db.execute(sql`ANALYZE url_params, structured_data, hreflang`);
+    await db.execute(sql`ANALYZE ${sql.join(MID_RUN_ANALYZE.map((t) => sql.identifier(t)), sql`, `)}`);
 
     // Query rules run after the page rules: they read the crawl's tables whole
     // (in SQL), so they are unaffected by the page cursor. In registry order, in

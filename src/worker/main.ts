@@ -59,6 +59,7 @@ import { registerInstance, stopInstance } from "./instance.js";
 import { assertTenantCap } from "./jobs.js";
 import { JobRunner } from "./runner.js";
 import { timingWith, type Timing } from "./timing.js";
+import { detailOf } from "../errors.js";
 
 export interface StartWorkerOptions {
   db: Db;
@@ -206,7 +207,7 @@ export async function startWorker(opts: StartWorkerOptions): Promise<RunningWork
       // Still beating while the crawls close (module header).
       const beat = setInterval(() => {
         runner.beatOnce().catch((error: unknown) => {
-          log(`worker ${id}: heartbeat during shutdown failed — ${messageOf(error)}`);
+          log(`worker ${id}: heartbeat during shutdown failed — ${detailOf(error)}`);
         });
       }, timing.heartbeat);
       // Every step runs whatever an earlier one did; the first error is rethrown.
@@ -226,7 +227,7 @@ export async function startWorker(opts: StartWorkerOptions): Promise<RunningWork
       await step(() => closeServer(server));
       await step(() => stopInstance(opts.db, id));
       if (errors.length > 0) {
-        for (const extra of errors.slice(1)) log(`worker ${id}: a further shutdown step failed — ${messageOf(extra)}`);
+        for (const extra of errors.slice(1)) log(`worker ${id}: a further shutdown step failed — ${detailOf(extra)}`);
         throw errors[0];
       }
     })();
@@ -245,7 +246,7 @@ function createOpsServer(db: Db, metricsToken: string | null, log: (line: string
         res.end(JSON.stringify({ error: "not found" }));
       })
       .catch((error: unknown) => {
-        log(`worker: ops handler failed — ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+        log(`worker: ops handler failed — ${detailOf(error)}`);
         if (!res.headersSent) {
           res.writeHead(500, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "internal error" }));
@@ -272,8 +273,4 @@ function closeServer(server: Server): Promise<void> {
     server.closeAllConnections();
     server.close((error) => (error === undefined ? resolve() : reject(error)));
   });
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

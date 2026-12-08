@@ -47,7 +47,7 @@ import { JudgementError, parseJudgement, readStoredJudgement } from "../../src/r
 import { RULESET_VERSION } from "../../src/rules/registry/registry.js";
 import { mkDiscovery } from "../rules/mk-discovery.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 const SENTINEL = "sk_live_27d_SENTINEL";
@@ -199,7 +199,7 @@ beforeAll(async () => {
   }
 
   const config: ServiceConfig = {
-    credentialKeys: TEST_CREDENTIAL_KEYS,
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
     allowedDomains: [],
     exportDir,
     renderDir,
@@ -599,7 +599,7 @@ describe("crawl events: no credential and no sent key in any detail", () => {
     credApi = createApiServer({
       db,
       config: {
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         token: TOKEN,
         allowedDomains: ["127.0.0.1"],
         crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },

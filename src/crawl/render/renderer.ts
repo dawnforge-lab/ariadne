@@ -119,10 +119,16 @@
  *    same-origin: skipped as paint-only), and so does every image when
  *    `imageDimensions` is null. A lookup that rejects is OURS: it shuts the
  *    render and `render` throws, like any protocol command of ours that
- *    failed. Per render, each URL is looked up once and at most
- *    `IMAGE_LOOKUP_CONCURRENCY` lookups wait on the database at a time
- *    (`perRenderLookup`), so a page that loops image requests cannot flood
- *    the pass's pool. A cors-mode image (`crossorigin`) gets
+ *    failed. Per render, each URL is looked up once, ONE lookup waits on
+ *    the database at a time, and the URLs asked for meanwhile are taken
+ *    together by the next one (`perRenderLookup`), so a page that loops image
+ *    requests cannot flood the pass's pool. At the render's end the queued
+ *    lookups are settled without a query, and `render` returns only once the
+ *    one running lookup (bounded by its statement timeout) has ended, with
+ *    its failure thrown (`RenderTraffic.lookupsIdle`): a render worker holds
+ *    at most one main-pool client at any time (29f G2, Task 11). Lookups run
+ *    in the render's own async context (the paused-request listener is bound
+ *    to it). A cors-mode image (`crossorigin`) gets
  *    `Access-Control-Allow-Origin` set to its own request's `Origin`, with
  *    credentials allowed: still answered here, still sent nowhere. The
  *    srcset lookup and the `<img>` measurement run in an ISOLATED WORLD of
@@ -162,6 +168,16 @@
  *    was captured before they failed — a page that throws and then times out
  *    is where it matters most. The renderer's own aborts are never failures,
  *    only the `blockedByRenderer` counts.
+ *  - **A stuck browser cannot hang the pass (Phase 29f G5).** Every page,
+ *    context and browser close is raced against `RENDER_CLOSE_TIMEOUT_MS`. A
+ *    page or context close that does not finish makes that page's render a
+ *    `close timeout: …` render error (a row, rule 7) and marks the browser for
+ *    a relaunch (`PageRenderer.relaunch`): the old browser is closed (bounded
+ *    too) once no render is in flight on it, and a new one is launched with
+ *    the same switches, behind the SAME host gate and network fence — what a
+ *    host taught the gate is never forgotten by a relaunch (rule 9). At most
+ *    `RENDER_MAX_RELAUNCHES` a pass; past that, or when the relaunch itself
+ *    fails, the pass fails loudly (`runRenderPass` records why).
  *
  * THE DOM IS MEASURED TWICE, BY TWO DIFFERENT INSTRUMENTS, and the two answers
  * are kept in two families of columns that no rule may mix (see the family
@@ -198,6 +214,7 @@
  * is byte-identical to the string the numbers were computed from, so an auditor
  * who disbelieves a finding can re-run the analyzer over the evidence itself.
  */
+import { AsyncResource } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
 import { createServer as createTcpServer, type AddressInfo, type Server } from "node:net";
@@ -224,6 +241,7 @@ import {
   SRCSET_LOOKUP_SCRIPT,
   checkStoredImage,
   classifyImages,
+  ImageLookupShutError,
   perRenderLookup,
   readImageMeasurement,
   readSrcsetReply,
@@ -231,6 +249,7 @@ import {
   standInSvg,
   type ImageDimensionLookup,
   type ImageMeasurement,
+  type PerRenderLookup,
   type RenderImage,
   type RenderImages,
   type SrcsetMatch,
@@ -257,6 +276,7 @@ import {
   type AddressResolver,
 } from "../url-policy.js";
 import { storableDeep } from "../storable-text.js";
+import { detailOf } from "../../errors.js";
 
 /**
  * The two waits, as production runs them.
@@ -1138,7 +1158,7 @@ class RenderTraffic {
    * `imageDimensions` behind this render's dedupe and concurrency cap
    * (`perRenderLookup`, M2), or null when there are no stand-ins. Per render.
    */
-  private readonly imageLookup: ImageDimensionLookup | null;
+  private readonly imageLookup: PerRenderLookup | null;
   /**
    * The execution context of this render's isolated world in the main frame
    * (`isolatedEvaluate`), or null until it is made — and again after a
@@ -1178,8 +1198,10 @@ class RenderTraffic {
     private readonly credentials: CredentialTarget | null,
     /** Stored image sizes (Phase 29b); null: no stand-ins, every image aborted. */
     imageDimensions: ImageDimensionLookup | null,
+    /** The renderer's log: where a render reaching its image-lookup cap is said (once). */
+    log: (line: string) => void,
   ) {
-    this.imageLookup = imageDimensions === null ? null : perRenderLookup(imageDimensions);
+    this.imageLookup = imageDimensions === null ? null : perRenderLookup(imageDimensions, log);
     this.broken = new Promise<never>((_, reject) => {
       this.breakWith = reject;
     });
@@ -1190,9 +1212,17 @@ class RenderTraffic {
 
   /** Wire the listeners and turn interception on. Call before the navigation. */
   async start(): Promise<void> {
-    this.cdp.on("Fetch.requestPaused", (event) => {
-      this.guard(this.onPaused(event as unknown as PausedRequest));
-    });
+    // Bound to the async context `start` runs in — the render's, and so its
+    // worker's (29f Task 11, fix round 1). Unbound, CDP events run in the
+    // context the browser connection was made in, and the image lookups they
+    // start would be the pass's, not the worker's, to anything that tracks
+    // which task holds a database client (AsyncLocalStorage).
+    this.cdp.on(
+      "Fetch.requestPaused",
+      AsyncResource.bind((event: unknown) => {
+        this.guard(this.onPaused(event as PausedRequest));
+      }),
+    );
     this.cdp.on("Network.responseReceived", (event) => {
       const e = event as unknown as { requestId: string; response: NetworkResponse };
       this.onResponse(e.requestId, e.response);
@@ -1267,6 +1297,20 @@ class RenderTraffic {
   }
 
   /**
+   * Resolves once none of this render's image lookups still holds or waits
+   * for a database client (`PerRenderLookup.idle`), with the failures of the
+   * lookups it waited for; at once, with none, when there is no lookup.
+   * Awaited by `render` after `shut`, so a render never returns while a query
+   * of its own still runs (29f G2, Task 11): the worker's next write is then
+   * its only client. A lookup that fails AFTER the shut reaches `guard` only
+   * once `render` has stopped reading `failure`, so these failures are
+   * returned for `render` to throw — never left recorded nowhere.
+   */
+  lookupsIdle(): Promise<unknown[]> {
+    return this.imageLookup === null ? Promise.resolve([]) : this.imageLookup.idle();
+  }
+
+  /**
    * The render is over, or broke: fail everything still queued, and from now
    * on fail whatever pauses. Idempotent. Awaited by `render` before the page
    * is closed, so nothing it held is let go by the close.
@@ -1274,6 +1318,9 @@ class RenderTraffic {
   async shut(): Promise<void> {
     this.open = false;
     this.queue.length = 0;
+    // Queued image lookups are settled without a query, later ones refused:
+    // only the one already running goes on (`lookupsIdle` waits for it).
+    this.imageLookup?.shut();
     // EVERY held request is tried, whatever the one before it did: a failure
     // to fail one is not a reason to leave the rest paused for the close to
     // let go. The errors are collected and thrown after.
@@ -1524,9 +1571,10 @@ class RenderTraffic {
     work.catch((error: unknown) => {
       if (!this.open && this.failure === null) {
         // The render ended under it and the page is going: a command that
-        // failed on a closing target is not news. Anything else after shut
-        // is still ours, and still recorded.
-        if (isTargetClosed(error)) return;
+        // failed on a closing target is not news, nor is an image lookup the
+        // shut settled without running. Anything else after shut is still
+        // ours, and still recorded.
+        if (isTargetClosed(error) || error instanceof ImageLookupShutError) return;
       }
       if (this.failure === null) {
         this.failure = error instanceof Error ? error : new Error(String(error));
@@ -2103,6 +2151,17 @@ function requestUrlOf(url: string): string {
   return parsed.href;
 }
 
+/**
+ * The failure of the image lookup(s) a render waited for after its shut
+ * (29f Task 11, fix round 1): ours, a failed query, so it stops the render
+ * like any lookup failure. One is thrown as it is; more (not expected: after
+ * the shut at most one lookup runs) are thrown together.
+ */
+function renderLookupFailure(errors: unknown[]): unknown {
+  if (errors.length === 1) return errors[0];
+  return new AggregateError(errors, `render: ${errors.length} image dimension lookups failed after the render ended`);
+}
+
 /** The browser or Playwright telling us the page, context or session is gone. */
 function isTargetClosed(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -2201,6 +2260,79 @@ export interface RenderTestFaults {
    * a browser that refused the command. Read on every render.
    */
   failTermination?: () => Error | null;
+  /**
+   * Asked as each page, context or browser close starts (Phase 29f G5). True:
+   * that close never settles — the close is not even sent — so the close bound
+   * (`RENDER_CLOSE_TIMEOUT_MS`, or `closeTimeoutMs`) is what ends the wait,
+   * exactly as with a browser that stopped answering. What it leaves open dies
+   * with the browser at the relaunch.
+   */
+  hangClose?: (what: RenderClosable) => boolean;
+  /**
+   * Replaces `RENDER_CLOSE_TIMEOUT_MS` for a close `hangClose` hung, and for
+   * nothing else (Phase 29f G5). A real close keeps the production bound: a
+   * shortened bound on it makes a slow-but-working close on a loaded machine
+   * a close timeout the test never injected (a relaunch's real
+   * `browser.close()` took 202–353 ms under a full suite against a 200 ms
+   * bound, and failed the relaunch). Read on every close.
+   */
+  closeTimeoutMs?: number;
+  /**
+   * Asked as each launch reads the browser's process id (29f final review).
+   * True: that read never settles — nothing is sent — so the read bound
+   * (`RENDER_PID_READ_TIMEOUT_MS`, or `pidReadTimeoutMs`) is what ends the
+   * wait, exactly as with a browser that never answers CDP.
+   */
+  hangPidRead?: () => boolean;
+  /** Replaces `RENDER_PID_READ_TIMEOUT_MS`. Read on every launch. */
+  pidReadTimeoutMs?: number;
+}
+
+/** How long a page, context or browser close may take before it is a close timeout (Phase 29f G5). */
+export const RENDER_CLOSE_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a launch may wait for the browser to name its process id over CDP
+ * (29f final review). A browser that never answers is a failed launch, never a
+ * pass — and an API run slot — held forever.
+ */
+export const RENDER_PID_READ_TIMEOUT_MS = 10_000;
+
+/** How many times one render pass may relaunch its browser after close timeouts (Phase 29f G5). */
+export const RENDER_MAX_RELAUNCHES = 3;
+
+/** How every render error a close timeout produced begins (`RenderCloseTimeoutError`). */
+export const CLOSE_TIMEOUT_PREFIX = "close timeout:";
+
+/** What the renderer closes, each bounded by the close timeout. */
+export type RenderClosable = "page" | "context" | "browser";
+
+/**
+ * A page, context or browser close that did not finish within the close
+ * bound (Phase 29f G5). Its message is the page's `render_error` when the
+ * close was a render's own.
+ */
+export class RenderCloseTimeoutError extends Error {
+  constructor(
+    readonly what: RenderClosable,
+    readonly ms: number,
+  ) {
+    super(
+      `${CLOSE_TIMEOUT_PREFIX} the browser${what === "browser" ? "" : ` ${what}`} did not close ` +
+        `within ${ms} ms`,
+    );
+    this.name = "RenderCloseTimeoutError";
+  }
+}
+
+/** A close timeout past the pass's `RENDER_MAX_RELAUNCHES` relaunches (Phase 29f G5). */
+export class RenderRelaunchLimitError extends Error {
+  constructor() {
+    super(
+      `the render browser needed more than ${RENDER_MAX_RELAUNCHES} relaunches after close timeouts`,
+    );
+    this.name = "RenderRelaunchLimitError";
+  }
 }
 
 /**
@@ -2447,13 +2579,32 @@ export interface UnpinnedHost {
  * `clearState`), `sessionStorage` and the JS heap die with the page, and
  * service workers never start. A context that cannot be shown clean is closed
  * rather than reused.
+ *
+ * THE BROWSER CAN BE REPLACED, the policy cannot (Phase 29f G5). A close that
+ * times out marks the browser for a relaunch (`relaunch`); the gate, the fence,
+ * the pinned addresses and the launch switches are this instance's and outlive
+ * every browser it launches.
  */
 export class PageRenderer {
   private readonly idle: ContextSlot[] = [];
   private readonly originHost: string;
+  /** A close timed out on the current browser: the next render, or `relaunch`, replaces it. */
+  private needsRelaunch = false;
+  /** The relaunch in progress, shared by every caller (single-flight). */
+  private relaunching: Promise<void> | null = null;
+  /** The relaunch that failed, once one has: every later render and relaunch throws it. */
+  private relaunchError: { error: unknown } | null = null;
+  private relaunchCount = 0;
+  /** Renders past `browserReady`, on whatever browser was current when they started. */
+  private inFlight = 0;
+  private drainWaiters: Array<() => void> = [];
+  private closed = false;
 
   private constructor(
-    private readonly browser: Browser,
+    /** Null only between a relaunch's close and its launch, after a failed relaunch, and after `close`. */
+    private browser: LaunchedBrowser | null,
+    /** `chromium.launch`'s switches, kept so a relaunch starts the same browser. */
+    private readonly launchArgs: readonly string[],
     private readonly fence: NetworkFence,
     /** The hostname spellings the browser can reach (pinned and exempt from the fence). */
     private readonly pinnedHosts: ReadonlySet<string>,
@@ -2550,26 +2701,29 @@ export class PageRenderer {
       }
     }
     const fence = await NetworkFence.open();
-    let browser: Browser;
+    const launchArgs = [
+      // `window.open` answers null and no popup is ever created: a popup
+      // is a page this renderer did not open, outside its interception.
+      "--block-new-web-contents",
+      // A shared worker's own requests are outside a page's interception
+      // (measured), so there are none.
+      "--disable-shared-workers",
+      ...browserNetworkSwitches({ origin: options.origin, fencePort: fence.port(), pinned }),
+    ];
+    let browser: LaunchedBrowser;
     try {
-      browser = await chromium.launch({
-        headless: true,
-        args: [
-          // `window.open` answers null and no popup is ever created: a popup
-          // is a page this renderer did not open, outside its interception.
-          "--block-new-web-contents",
-          // A shared worker's own requests are outside a page's interception
-          // (measured), so there are none.
-          "--disable-shared-workers",
-          ...browserNetworkSwitches({ origin: options.origin, fencePort: fence.port(), pinned }),
-        ],
-      });
+      browser = await launchBrowser(
+        launchArgs,
+        options.log ?? ((line) => console.error(line)),
+        options.testFaults ?? null,
+      );
     } catch (error) {
       await fence.close();
       throw error;
     }
     return new PageRenderer(
       browser,
+      launchArgs,
       fence,
       new Set(pinned.map((p) => p.hostname)),
       unpinned,
@@ -2675,6 +2829,41 @@ export class PageRenderer {
     const unpinned = unpinnedReason(url, this.pinnedHosts, this.unpinned);
     if (unpinned !== null) return failure(url, `policy refusal: ${unpinned}`, null, NO_TRAFFIC);
 
+    // A browser a close timed out on is replaced before anything else opens in
+    // it (Phase 29f G5), and a render never starts while a relaunch is under way.
+    await this.browserReady();
+    this.inFlight += 1;
+    const closing: CloseOutcome = { timeout: null };
+    try {
+      const result = await this.renderInBrowser(url, closing);
+      if (closing.timeout === null) return result;
+      // THE PAGE'S OWN CLOSE TIMED OUT: whatever it measured, this page is a
+      // `close timeout:` render error — the measurement came out of a browser
+      // that stopped answering, and its context was not shown clean. A failed
+      // render has no document, so the one already saved goes (as the axe
+      // timeout's does). Its traffic evidence and redirect stand.
+      if (result.htmlPath !== null) await removeSerialisedDom(url, result.htmlPath);
+      return failure(url, closing.timeout.message, result.redirectUrl, {
+        blockedRequests: result.blockedRequests,
+        skippedPaintRequests: result.skippedPaintRequests,
+        pacedRequests: result.pacedRequests,
+        cachedResponses: result.cachedResponses,
+        unpacedNetworkRequests: result.unpacedNetworkRequests,
+        console: result.console,
+      });
+    } finally {
+      this.inFlight -= 1;
+      if (this.inFlight === 0) for (const resolve of this.drainWaiters.splice(0)) resolve();
+    }
+  }
+
+  /**
+   * `render`'s browser half: one page in a pooled context. A page or context
+   * close of its own that times out is put in `closing` (and the browser
+   * marked for a relaunch) rather than thrown, so the render's result still
+   * comes back for `render` to turn into the page's `close timeout:` row.
+   */
+  private async renderInBrowser(url: string, closing: CloseOutcome): Promise<RenderResult> {
     const slot = this.idle.pop() ?? (await this.openSlot());
     let page: Page;
     let traffic: RenderTraffic;
@@ -2698,13 +2887,13 @@ export class PageRenderer {
         this.opts.testFaults,
         this.opts.credentials,
         this.opts.imageDimensions,
+        this.opts.log,
       );
       await traffic.start();
     } catch (error) {
       // Setting up our own instruments failed: the context is in an unknown
       // state and the error is ours. Neither is reused nor recorded.
-      await slot.context.close();
-      throw error;
+      return await this.discardContext(slot.context, error);
     }
     let crashed = false;
     page.on("crash", () => {
@@ -2714,6 +2903,8 @@ export class PageRenderer {
     let deadline: RenderDeadline | null = null;
     /** The deadline ran out: the page is terminated and its context discarded. */
     let ranOut = false;
+    /** What the render body threw, kept beside an image lookup failing after the shut. */
+    let bodyThrew: { error: unknown } | null = null;
 
     try {
       // The DOCUMENT's wait is spent HERE, after the page and its
@@ -3000,6 +3191,9 @@ export class PageRenderer {
         a11y,
         ...trafficEvidence,
       };
+    } catch (error) {
+      bodyThrew = { error };
+      throw error;
     } finally {
       // Shut FIRST — every queued request failed, every later one failed on
       // arrival — and only then close the page, so nothing the page asks for
@@ -3010,11 +3204,41 @@ export class PageRenderer {
       // deadline ran out has its context discarded with the page, as a
       // crashed one does (`release`).
       deadline?.clear();
+      let lookupErrors: unknown[] = [];
+      /** What the shut or the release threw: as before, it is what this render throws. */
+      let cleanupThrew: { error: unknown } | null = null;
       try {
-        await traffic.shut();
-        await this.opts.testFaults?.holdAfterShut?.();
-      } finally {
-        await this.release(slot, page, traffic, crashed || ranOut);
+        try {
+          await traffic.shut();
+          await this.opts.testFaults?.holdAfterShut?.();
+        } finally {
+          try {
+            await this.release(slot, page, traffic, crashed || ranOut, closing);
+          } finally {
+            // The shut settled every queued lookup without a query; at most
+            // the one already running goes on, bounded by its statement
+            // timeout. The render does not return under it: one main-pool
+            // client per render worker, never a second beside the worker's
+            // next write (29f G2, Task 11). Its failure is thrown below,
+            // never dropped.
+            lookupErrors = await traffic.lookupsIdle();
+          }
+        }
+      } catch (error) {
+        cleanupThrew = { error };
+      }
+      if (lookupErrors.length === 0) {
+        if (cleanupThrew !== null) throw cleanupThrew.error;
+      } else {
+        // Every failure surfaces: what the body or the cleanup threw, and the
+        // lookup that failed after the shut.
+        const earlier = [bodyThrew, cleanupThrew].flatMap((t) => (t === null ? [] : [t.error]));
+        const after = renderLookupFailure(lookupErrors);
+        if (earlier.length === 0) throw after;
+        throw new AggregateError(
+          [...earlier, after],
+          "render: the render failed, and an image dimension lookup failed after it ended",
+        );
       }
     }
   }
@@ -3081,18 +3305,188 @@ export class PageRenderer {
     }
   }
 
+  /** How many times this renderer replaced its browser after close timeouts (Phase 29f G5). */
+  get relaunches(): number {
+    return this.relaunchCount;
+  }
+
+  /** A relaunch failed — over the cap, its close timed out, or its launch failed. */
+  get relaunchFailed(): boolean {
+    return this.relaunchError !== null;
+  }
+
+  /**
+   * Whether `error` is the failed relaunch's own error — the one every later
+   * `render` and `relaunch` throws — so a pass records the relaunch sentence
+   * only when that is what stopped it.
+   */
+  isRelaunchFailure(error: unknown): boolean {
+    return this.relaunchError !== null && this.relaunchError.error === error;
+  }
+
+  /**
+   * Replace a browser a close timed out on (Phase 29f G5). A no-op when no
+   * close has timed out since the last relaunch.
+   *
+   * SINGLE-FLIGHT: concurrent callers share one relaunch, and a caller that
+   * arrives after it finished, for a close timeout it already covered, finds
+   * nothing to do — two workers whose closes hung together cost one relaunch.
+   *
+   * It waits until no render is in flight on the old browser (each is bounded
+   * by its deadline and the close bound), so every close timeout they hit is
+   * covered by this relaunch; renders that start meanwhile wait for the new
+   * browser (`browserReady`). The pooled contexts go with the old browser. The
+   * old browser's close is bounded too, and a timeout there throws
+   * `RenderCloseTimeoutError("browser")` after its process is killed
+   * (`closeBrowser`), rather than leaving it running beside a new one. The new browser gets the same switches, and
+   * the gate, the fence and the pinned addresses are kept — a relaunch never
+   * resets what a host taught the gate (rule 9).
+   *
+   * THE CAP. The `RENDER_MAX_RELAUNCHES + 1`-th relaunch throws
+   * `RenderRelaunchLimitError`. A failed relaunch is final: it is thrown to
+   * every later `render` and `relaunch`, and `relaunchFailed` says so.
+   */
+  async relaunch(): Promise<void> {
+    if (this.relaunchError !== null) throw this.relaunchError.error;
+    if (this.relaunching !== null) return this.relaunching;
+    if (!this.needsRelaunch) return;
+    if (this.closed) throw new Error("PageRenderer.relaunch: the renderer is closed");
+    const run = this.relaunchOnce();
+    this.relaunching = run;
+    try {
+      await run;
+    } catch (error) {
+      this.relaunchError = { error };
+      throw error;
+    } finally {
+      this.relaunching = null;
+    }
+  }
+
+  private async relaunchOnce(): Promise<void> {
+    await this.drained();
+    // Every render that was in flight on the old browser has ended — and come
+    // back with its own honest result — before anything else happens, the cap
+    // included (fix round 1): a pass stopped by the cap must not leave a render
+    // running on a browser it is about to close. A close timeout any of them
+    // hit is covered by this relaunch.
+    if (this.relaunchCount >= RENDER_MAX_RELAUNCHES) throw new RenderRelaunchLimitError();
+    this.needsRelaunch = false;
+    this.idle.length = 0;
+    const old = this.browser;
+    if (old === null) throw new Error("PageRenderer.relaunch: no browser to replace");
+    this.browser = null;
+    await this.closeBrowser(old);
+    this.browser = await launchBrowser(this.launchArgs, this.opts.log, this.opts.testFaults);
+    this.relaunchCount += 1;
+  }
+
+  /**
+   * Close a browser, bounded. A close that times out SIGKILLs the browser's
+   * process (its PID was read at launch, `LaunchedBrowser`), so a wedged
+   * Chromium does not outlive the pass in a long-lived worker; the timeout is
+   * still thrown. A process already gone (ESRCH) is what the kill wanted; any
+   * other kill failure joins the timeout.
+   */
+  private async closeBrowser(launched: LaunchedBrowser): Promise<void> {
+    try {
+      await this.boundedClose("browser", () => launched.browser.close());
+    } catch (error) {
+      if (!(error instanceof RenderCloseTimeoutError)) throw error;
+      const killError = killBrowserProcess(launched.pid);
+      if (killError === null) throw error;
+      throw new AggregateError(
+        [error, killError],
+        `${error.message}, and its process ${launched.pid} could not be killed ` +
+          `(${firstLine(killError)})`,
+      );
+    }
+  }
+
+  /** The OS process id of the current browser, or null when there is none (closed, or a relaunch failed). */
+  get browserProcessId(): number | null {
+    return this.browser?.pid ?? null;
+  }
+
+  /** Wait out a relaunch that is due or under way; throw a failed one. */
+  private async browserReady(): Promise<void> {
+    while (this.relaunchError !== null || this.relaunching !== null || this.needsRelaunch) {
+      await this.relaunch();
+    }
+  }
+
+  /** Resolves when no render is in flight. */
+  private drained(): Promise<void> {
+    if (this.inFlight === 0) return Promise.resolve();
+    return new Promise((resolve) => this.drainWaiters.push(resolve));
+  }
+
+  /**
+   * Run one close against the close bound (Phase 29f G5). A close that fails
+   * throws its own error; one that does not finish in time throws
+   * `RenderCloseTimeoutError`, and if it fails later still, that is logged —
+   * the timeout already failed loudly, the late error is the operator's detail.
+   */
+  private async boundedClose(what: RenderClosable, close: () => Promise<void>): Promise<void> {
+    const faults = this.opts.testFaults;
+    const hung = faults?.hangClose?.(what) === true;
+    // A real close always gets the production bound; `closeTimeoutMs` ends only
+    // a hang the test injected (see `RenderTestFaults.closeTimeoutMs`).
+    const ms = hung ? (faults?.closeTimeoutMs ?? RENDER_CLOSE_TIMEOUT_MS) : RENDER_CLOSE_TIMEOUT_MS;
+    const closing: Promise<void> = hung ? new Promise<void>(() => undefined) : close();
+    const outcome = await settleWithin(closing, ms, what, this.opts.log);
+    if (outcome === "timeout") throw new RenderCloseTimeoutError(what, ms);
+  }
+
+  /**
+   * Close a context after a failure of OURS, bounded. The failure is what is
+   * thrown; a close that fails or times out after it joins it (an
+   * `AggregateError`) instead of replacing it, and a timeout marks the browser
+   * for a relaunch.
+   */
+  private async discardContext(context: BrowserContext, failed: unknown): Promise<never> {
+    try {
+      await this.boundedClose("context", () => context.close());
+    } catch (closeError) {
+      if (closeError instanceof RenderCloseTimeoutError) this.needsRelaunch = true;
+      throw new AggregateError(
+        [failed, closeError],
+        `${firstLine(failed)} — and the browser context could not be closed after it ` +
+          `(${firstLine(closeError)})`,
+      );
+    }
+    throw failed;
+  }
+
+  /**
+   * Close the browser and the fence. A relaunch under way finishes first, so
+   * the browser it launches is the one closed here; its failure is already
+   * the error of the caller that asked for it (every relaunch has one) and is
+   * not thrown a second time. The close is bounded: a timeout throws
+   * `RenderCloseTimeoutError("browser")` once the fence is closed, after the
+   * browser's process is killed (`closeBrowser`). A browser a failed relaunch
+   * gave up on was killed there and is not closed again.
+   */
   async close(): Promise<void> {
+    this.closed = true;
+    const pending = this.relaunching;
+    if (pending !== null) await pending.then(() => undefined, () => undefined);
     // Closing the browser closes every context the pool still holds.
     this.idle.length = 0;
+    const browser = this.browser;
+    this.browser = null;
     try {
-      await this.browser.close();
+      if (browser !== null) await this.closeBrowser(browser);
     } finally {
       await this.fence.close();
     }
   }
 
   private async openSlot(): Promise<ContextSlot> {
-    const context = await this.browser.newContext({
+    if (this.browser === null) {
+      throw new Error("PageRenderer: no browser to open a context in (closed, or a relaunch failed)");
+    }
+    const context = await this.browser.browser.newContext({
       userAgent: this.opts.userAgent,
       // A desktop viewport, fixed: a responsive site serves a different DOM at
       // a different width, and a render whose word count depended on an
@@ -3112,8 +3506,7 @@ export class PageRenderer {
       const janitor = await context.newCDPSession(janitorPage);
       return { context, ledger: new FreshnessLedger(), janitor };
     } catch (error) {
-      await context.close();
-      throw error;
+      return await this.discardContext(context, error);
     }
   }
 
@@ -3150,31 +3543,226 @@ export class PageRenderer {
    * and the clear both need that thread, so the clean path could wait on it
    * forever. Closing the context is the browser's own act and needs nothing
    * from the page. `discard` is either.
+   *
+   * EVERY CLOSE IS BOUNDED (Phase 29f G5). A page or context close that times
+   * out is the render's `close timeout:` (`closing`), the slot is not reused —
+   * its context goes with the browser at the relaunch it marks — and nothing
+   * is thrown: the render itself came back.
    */
   private async release(
     slot: ContextSlot,
     page: Page,
     traffic: RenderTraffic,
     discard: boolean,
+    closing: CloseOutcome,
   ): Promise<void> {
     if (discard) {
-      await slot.context.close();
+      try {
+        await this.boundedClose("context", () => slot.context.close());
+      } catch (error) {
+        if (!(error instanceof RenderCloseTimeoutError)) throw error;
+        this.closeTimedOut(closing, error);
+      }
       return;
     }
     try {
       await traffic.silence();
-      await page.close();
+      await this.boundedClose("page", () => page.close());
       await this.clearState(slot);
     } catch (error) {
-      await slot.context.close();
-      throw new Error(
-        `render isolation failed: could not clear the browser context after rendering ` +
-          `(${firstLine(error)}) — the next page would inherit this one's state, so the ` +
-          "pass stops instead",
-        { cause: error },
+      if (error instanceof RenderCloseTimeoutError) {
+        this.closeTimedOut(closing, error);
+        return;
+      }
+      await this.discardContext(
+        slot.context,
+        new Error(
+          `render isolation failed: could not clear the browser context after rendering ` +
+            `(${firstLine(error)}) — the next page would inherit this one's state, so the ` +
+            "pass stops instead",
+          { cause: error },
+        ),
       );
     }
     this.idle.push(slot);
+  }
+
+  /** A render's own close timed out: its result becomes the close timeout, and the browser is due a relaunch. */
+  private closeTimedOut(closing: CloseOutcome, error: RenderCloseTimeoutError): void {
+    closing.timeout = error;
+    this.needsRelaunch = true;
+  }
+}
+
+/** Where a render's own close timeout is put, for `render` to turn into the page's row. */
+interface CloseOutcome {
+  timeout: RenderCloseTimeoutError | null;
+}
+
+/** A launched browser and its OS process id, read once at launch so a wedged close can be ended by a kill. */
+interface LaunchedBrowser {
+  browser: Browser;
+  pid: number;
+}
+
+/**
+ * Wait for `closing` at most `ms`. A close that loses the race and fails
+ * later is logged (`detailOf`): the timeout already failed loudly, the late
+ * error is the operator's detail. A close that fails in time throws its error.
+ */
+async function settleWithin(
+  closing: Promise<void>,
+  ms: number,
+  what: RenderClosable,
+  log: (line: string) => void,
+): Promise<"closed" | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+  });
+  let outcome: "closed" | "timeout";
+  try {
+    outcome = await Promise.race([closing.then(() => "closed" as const), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome === "timeout") {
+    closing.catch((error: unknown) =>
+      log(
+        `render close: the browser ${what} close that timed out after ${ms} ms then failed: ` +
+          detailOf(error),
+      ),
+    );
+  }
+  return outcome;
+}
+
+/**
+ * Launch the render browser with `args` (`PageRenderer.launch` builds them,
+ * `relaunch` reuses them) and read its process id, bounded by
+ * `RENDER_PID_READ_TIMEOUT_MS`. A browser whose process id cannot be read — the
+ * read failed, or had no answer in time — is a failed launch (no fallback: a
+ * browser that could not be killed if it wedged is not run): it is closed,
+ * bounded, and the reason thrown. A close that times out there cannot kill the
+ * browser (its process id is unknown), and the error says so.
+ */
+async function launchBrowser(
+  args: readonly string[],
+  log: (line: string) => void,
+  faults: RenderTestFaults | null,
+): Promise<LaunchedBrowser> {
+  const browser = await chromium.launch({ headless: true, args: [...args] });
+  try {
+    return { browser, pid: await boundedProcessId(browser, faults, log) };
+  } catch (error) {
+    const failed = new Error(
+      `the render browser launched but its process id could not be read (${firstLine(error)})`,
+      { cause: error },
+    );
+    let outcome: "closed" | "timeout";
+    try {
+      outcome = await settleWithin(browser.close(), RENDER_CLOSE_TIMEOUT_MS, "browser", log);
+    } catch (closeError) {
+      throw new AggregateError(
+        [failed, closeError],
+        `${failed.message} — and the browser could not be closed after it (${firstLine(closeError)})`,
+      );
+    }
+    if (outcome === "timeout") {
+      const timeout = new RenderCloseTimeoutError("browser", RENDER_CLOSE_TIMEOUT_MS);
+      throw new AggregateError(
+        [failed, timeout],
+        `${failed.message} — and ${timeout.message}; with no process id it could not be killed`,
+      );
+    }
+    throw failed;
+  }
+}
+
+/**
+ * `browserProcessId`, raced against `RENDER_PID_READ_TIMEOUT_MS` (or the test
+ * fault's bound). No answer in time throws; a read that fails after that is
+ * logged — the timeout already failed the launch loudly, the late error is the
+ * operator's detail.
+ */
+async function boundedProcessId(
+  browser: Browser,
+  faults: RenderTestFaults | null,
+  log: (line: string) => void,
+): Promise<number> {
+  const ms = faults?.pidReadTimeoutMs ?? RENDER_PID_READ_TIMEOUT_MS;
+  const reading: Promise<number> =
+    faults?.hangPidRead?.() === true ? new Promise<number>(() => undefined) : browserProcessId(browser);
+  let timer: NodeJS.Timeout | undefined;
+  const bound = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
+  });
+  let outcome: number | "timeout";
+  try {
+    outcome = await Promise.race([reading, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome === "timeout") {
+    reading.catch((error: unknown) =>
+      log(`render launch: the process-id read that timed out after ${ms} ms then failed: ${detailOf(error)}`),
+    );
+    throw new Error(`SystemInfo.getProcessInfo did not answer within ${ms} ms`);
+  }
+  return outcome;
+}
+
+/**
+ * The browser's own OS process id, from `SystemInfo.getProcessInfo` over a
+ * browser-level CDP session (the one process of type "browser"; a pipe-launched
+ * Playwright `Browser` exposes no process handle). The session is detached
+ * after the read.
+ */
+async function browserProcessId(browser: Browser): Promise<number> {
+  const session = await browser.newBrowserCDPSession();
+  let info: unknown;
+  try {
+    info = await session.send("SystemInfo.getProcessInfo");
+  } catch (error) {
+    try {
+      await session.detach();
+    } catch (detachError) {
+      throw new AggregateError(
+        [error, detachError],
+        `${firstLine(error)} — and the session could not be detached`,
+      );
+    }
+    throw error;
+  }
+  await session.detach();
+  const processes = (info as { processInfo?: unknown } | null)?.processInfo;
+  const browsers = Array.isArray(processes)
+    ? processes.filter(
+        (p): p is { type: string; id?: unknown } =>
+          typeof p === "object" && p !== null && (p as { type?: unknown }).type === "browser",
+      )
+    : [];
+  const id = browsers.length === 1 ? browsers[0]!.id : undefined;
+  if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
+    throw new Error(
+      "SystemInfo.getProcessInfo did not name exactly one browser process with an id: " +
+        JSON.stringify(info).slice(0, 300),
+    );
+  }
+  return id;
+}
+
+/**
+ * SIGKILL a browser process whose close timed out. Null when it is gone —
+ * killed, or already dead (ESRCH) — otherwise why it could not be killed.
+ */
+function killBrowserProcess(pid: number): unknown {
+  try {
+    process.kill(pid, "SIGKILL");
+    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return null;
+    return error;
   }
 }
 

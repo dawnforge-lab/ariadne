@@ -56,14 +56,25 @@ compose layout). Environment:
 
 | process | required | optional |
 |---|---|---|
-| `api:serve` | `DATABASE_URL`, `ARIADNE_API_TOKEN`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_HEAP_MB` | `ARIADNE_API_PORT`, `ARIADNE_API_HOST`, `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`, `ARIADNE_METRICS_TOKEN`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`, `ARIADNE_GIT_SHA` |
-| `worker:serve` | `DATABASE_URL`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_WORKER_HTTP_PORT`, `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_HEAP_MB` | `ARIADNE_WORKER_CONCURRENCY` (1), `ARIADNE_TENANT_MAX_RUNNING` (1), `ARIADNE_METRICS_TOKEN`, `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS` |
-| `mcp:serve` (stdio) | `DATABASE_URL`, `ARIADNE_TENANT`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_HEAP_MB` | `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR` |
+| `api:serve` | `DATABASE_URL`, `ARIADNE_API_TOKEN`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_HEAP_MB` | `ARIADNE_API_PORT`, `ARIADNE_API_HOST`, `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`, `ARIADNE_METRICS_TOKEN`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`, `ARIADNE_GIT_SHA`, `ARIADNE_DB_POOL_MAX` (14), `ARIADNE_API_MAX_RUNS` (3), `ARIADNE_TENANT_MAX_API_RUNS` (1) |
+| `worker:serve` | `DATABASE_URL`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_WORKER_HTTP_PORT`, `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_HEAP_MB` | `ARIADNE_WORKER_CONCURRENCY` (1), `ARIADNE_TENANT_MAX_RUNNING` (1), `ARIADNE_METRICS_TOKEN`, `ARIADNE_CREDENTIALS_KEY_PREVIOUS`, `ARIADNE_CREDENTIALS_RETENTION_DAYS`, `ARIADNE_DB_POOL_MAX` (14) |
+| `mcp:serve` (stdio) | `DATABASE_URL`, `ARIADNE_TENANT`, `ARIADNE_CREDENTIALS_KEY`, `ARIADNE_HEAP_MB` | `ARIADNE_ALLOWED_DOMAINS`, `ARIADNE_EXPORT_DIR`, `ARIADNE_RENDER_DIR`, `ARIADNE_DB_POOL_MAX` (14), `ARIADNE_API_MAX_RUNS` (3), `ARIADNE_TENANT_MAX_API_RUNS` (1) |
 | `npm run demo`, `scripts/prune-test-crawls.ts` | `ARIADNE_CREDENTIALS_KEY` | |
 
 `ARIADNE_CREDENTIALS_KEY` is `<id>:<base64 of 32 bytes>`, the AES-256-GCM key a crawl's
 credentials are stored under; the database never holds it. `/healthz`, `/readyz` and
 `/metrics` answer before authentication on the API and each worker.
+
+`ARIADNE_DB_POOL_MAX` (default 14) is the size of each process's main Postgres connection
+pool. Beside it each process holds a dedicated heartbeat (liveness) connection, so a
+saturated main pool cannot make a live process look dead, and `api:serve` and
+`worker:serve` also open the scheduler's own session: up to `ARIADNE_DB_POOL_MAX` + 2
+connections for those, + 1 for `mcp:serve`. Size Postgres `max_connections` for the sum.
+`ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` cap synchronous `crawl_rules` /
+`crawl_render` passes per process and per tenant. Boot refuses a pool the runs cannot fit
+(4 clients per run, 2 reserved): `ARIADNE_API_MAX_RUNS` × 4 + 2 and
+`ARIADNE_WORKER_CONCURRENCY` × 4 + 2 must each be ≤ `ARIADNE_DB_POOL_MAX`, so a worker at
+concurrency 4 or more needs the pool raised (`docs/deploy.md`).
 
 Schedules (Phase 28c): `schedule_create` fires a crawl on a five-field cron in an IANA
 zone, then the rules (and a render pass if asked), so fired crawls can be compared;

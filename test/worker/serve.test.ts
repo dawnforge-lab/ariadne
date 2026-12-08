@@ -609,6 +609,7 @@ describe("worker:serve boot", () => {
         "ARIADNE_WORKER_HTTP_PORT",
         "ARIADNE_WORKER_CONCURRENCY",
         "ARIADNE_TENANT_MAX_RUNNING",
+        "ARIADNE_DB_POOL_MAX",
         "ARIADNE_METRICS_TOKEN",
         "ARIADNE_ALLOWED_DOMAINS",
       ]),

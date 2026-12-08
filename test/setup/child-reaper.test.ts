@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { assertNoStrayServe, reapAndReport, reapChildren, registerTestChild } from "./child-reaper.js";
+import { assertNoStrayServe, reapAndReport, reapChildren, registerTestChild, strayServePids } from "./child-reaper.js";
 
 // A PRIVATE pid dir: reaping the suite's shared one would SIGKILL other files' children.
 let dir: string;
@@ -81,6 +81,26 @@ describe("child reaper", () => {
       expect(() => assertNoStrayServe()).toThrow(new RegExp(`src/worker/serve.ts still alive after the suite.*${pid}`));
     } finally {
       proc.kill("SIGKILL");
+      await waitDead(pid);
+    }
+  });
+
+  it("assertNoStrayServe ignores a shell whose -c string merely mentions src/worker/serve.ts", async () => {
+    // Two commands, so bash stays the process instead of exec-ing `sleep` (which would drop the mention).
+    const shell = spawn("bash", ["-c", "sleep 30; : src/worker/serve.ts"], { cwd: process.cwd(), stdio: "ignore" });
+    const pid = shell.pid as number;
+    try {
+      const deadline = Date.now() + 2_000;
+      while (!readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("serve.ts")) {
+        if (Date.now() > deadline) throw new Error(`pid ${pid} never showed the serve.ts mention in its cmdline`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      // Asked about this shell only: another test file's real worker may be
+      // alive beside this one, and the guard rightly counts it (the guard as a
+      // whole runs after the suite, when none should be).
+      expect(strayServePids()).not.toContain(pid);
+    } finally {
+      shell.kill("SIGKILL");
       await waitDead(pid);
     }
   });

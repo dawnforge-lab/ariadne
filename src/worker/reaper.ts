@@ -105,6 +105,7 @@ import { recordEvent } from "../events/events.js";
 import { enqueueJob, JobBusyError, liveHolderSql, liveInstanceSql, type Writer } from "./jobs.js";
 import type { Timing } from "./timing.js";
 import type { TenantId } from "../tenant.js";
+import { messageOf } from "../errors.js";
 
 /**
  * How many times in a row the reaper requeues one crawl paused `worker_lost`
@@ -279,10 +280,6 @@ export class ReapError extends AggregateError {
     );
     this.name = "ReapError";
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** The two reasons a dead chain link's `schedule_chain_failed` gives (module header, step 1). */

@@ -16,6 +16,7 @@ import type { Db } from "../db/client.js";
 import type { CredentialVault } from "../crawl/credential-vault.js";
 import { reapOnce, type ReapSummary } from "./reaper.js";
 import type { Timing } from "./timing.js";
+import { detailOf } from "../errors.js";
 
 export interface ReaperLoopOptions {
   vault: CredentialVault;
@@ -81,7 +82,7 @@ export class ReaperLoop {
       })
       .catch((error: unknown) => {
         this.opts.log(
-          `${this.opts.label}: the reaper's tick failed — ${messageOf(error)}; retrying at the next tick`,
+          `${this.opts.label}: the reaper's tick failed — ${detailOf(error)}; retrying at the next tick`,
         );
       })
       .finally(() => {
@@ -102,8 +103,4 @@ function describeReap(summary: ReapSummary): string {
     `${summary.credentialsSwept} expired credential row(s) swept, ` +
     `${summary.instancesDeleted} dead instance(s) deleted`
   );
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

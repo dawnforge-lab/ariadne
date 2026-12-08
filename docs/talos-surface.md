@@ -1,11 +1,49 @@
 # The Ariadne surface Talos codes against
 
-**Status:** the contract as of Phase 29e (ruleset 0.29.0, migrations 0000–0061,
+**Status:** the contract as of Phase 29f (ruleset 0.29.0, migrations 0000–0062,
 38 MCP tools / 38 HTTP routes; every column label in this document is served
 under the ruleset version the engine reports — `rules_catalog`'s
 `rulesetVersion`, which the metric-table pass moves).
 `docs/talos-integration.md` says *why* the seam exists and what obligations bind
 it; this document says *what the seam is*.
+
+**What Phase 29f changes here so far: synchronous passes are capped, and a busy server
+says when to ask again.** No tool or route is added (38 / 38) and the ruleset is
+unchanged. `crawl_rules` and `crawl_render` gain two refusals, both additive codes:
+
+- **`SERVER_BUSY` (503).** The API process that took the call already runs
+  `ARIADNE_API_MAX_RUNS` (default 3) judgement or render passes. Sentence:
+  `this server is already running <n> judgement or render passes, its limit
+  (ARIADNE_API_MAX_RUNS); nothing was started — ask again in 30 seconds`.
+- **`TENANT_BUSY` (429).** The calling tenant already has `ARIADNE_TENANT_MAX_API_RUNS`
+  (default 1) passes running across every API process (a crashed process's pass does
+  not count). Sentence: `this tenant already has <n> judgement or render pass(es)
+  running (crawl <crawlId>: <kind>), its limit (ARIADNE_TENANT_MAX_API_RUNS); nothing
+  was started — ask again when it ends`. The crawl named is always the caller's own.
+  In in-process mode (stdio MCP, and any service built with the in-process crawl runner)
+  a scheduled chain's render or rules link is pinned to that instance, so while it runs
+  it counts toward `ARIADNE_TENANT_MAX_API_RUNS` and can be the crawl a `TENANT_BUSY`
+  refusal names; in workers mode (`api:serve`) those links are unpinned and do not count.
+- **Both carry when to ask again**: HTTP sends `Retry-After: 30` and both transports add
+  `retryAfterSeconds: 30` beside `{error, code}`. Nothing is written on either refusal
+  (no job row). The order is unchanged otherwise: ownership (404), then the server slot
+  (`SERVER_BUSY`), then the crawl's own busy check (`CONFLICT`) and, for a render, the
+  host (`HOST_BUSY`), then the tenant (`TENANT_BUSY`).
+- **Environment:** `ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` on `api:serve`
+  and stdio `mcp:serve`, and `ARIADNE_DB_POOL_MAX` (default 14) on every process; a bad
+  value is a boot error. `api:serve` refuses to start unless
+  `ARIADNE_API_MAX_RUNS` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX`, and `worker:serve` unless
+  `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 ≤ `ARIADNE_DB_POOL_MAX` (4 main-pool clients per
+  pass or job, 2 kept free); `docs/deploy.md` has the arithmetic. The 4 is a cap by
+  construction: each crawl, render pass and rules run holds at most its lanes (crawl 4,
+  render one per render worker, rules 2) whatever it has in flight.
+- **Pool gauges on `/metrics`:** `ariadne_db_pool_total`, `ariadne_db_pool_idle` and
+  `ariadne_db_pool_waiting`, the process's main-pool connections open, idle, and the
+  queries waiting for one, read at scrape time, labelled `role` only (`api` or `worker`).
+  The stdio MCP server serves no `/metrics` and registers none.
+- **Pinned** by `test/api/run-caps.test.ts`, `test/api/run-slots.test.ts`,
+  `test/db/pool-budget.test.ts`, `test/db/lanes.test.ts`, `test/db/pool-peak.test.ts` and
+  `test/ops/metrics.test.ts`.
 
 **What Phases 29c and 29e have changed here so far: the link graph is summarised per page, and
 two crawls can be diffed field by field.** Three tools and three routes are added
@@ -1535,15 +1573,15 @@ Two properties make the double-transport claim below cheap to trust:
 
 - The token is `ARIADNE_API_TOKEN`, minimum 16 characters, compared in constant
   time over SHA-256 digests (`src/api/auth.ts`). The server refuses to boot
-  without one (`test/api/http.test.ts:2172` "refuses to produce a config without
+  without one (`test/api/http.test.ts:2204` "refuses to produce a config without
   a token").
 - **The token is checked before routing**, so an unauthenticated caller cannot
   map the surface: an unknown path answers 401, not 404
-  (`test/api/http.test.ts:495` "checks the token before routing"). Every refusal
+  (`test/api/http.test.ts:506` "checks the token before routing"). Every refusal
   names *which* thing was wrong — missing header, wrong scheme, wrong token.
 - **MCP asks for no credential** and that is a posture, not an omission: an
   stdio client either started this process or was handed its pipes
-  (`test/api/mcp.test.ts:3040` "asks for no bearer token: an stdio client is the
+  (`test/api/mcp.test.ts:3065` "asks for no bearer token: an stdio client is the
   process that started this one"). If Ariadne's MCP server is ever mounted on a
   network transport, that argument dies with the change and a credential has to
   arrive with it.
@@ -1561,7 +1599,7 @@ Two properties make the double-transport claim below cheap to trust:
   trigger and still answers every query — the read-only posture a Talos
   deployment can run for reporting-only tenants
   (`test/api/mcp.test.ts:969` "refuses every crawl when the allowlist is empty",
-  `test/api/http.test.ts:823` "refuses every crawl when the allowlist is empty,
+  `test/api/http.test.ts:834` "refuses every crawl when the allowlist is empty,
   but still answers queries").
 - **`ServiceConfig.allowAnyPublicHost` is a second code-only process-trust seam**
   (the first is `crawlDefaults`), and a Talos reader who finds the field in
@@ -1593,6 +1631,8 @@ Two properties make the double-transport claim below cheap to trust:
 | The row's own state forbids it (still running, retired rule id, unreadable stored evidence; since Phase 27a also: a rule the crawl's judgement disables, asked for by `issue_urls` / `issue_inlinks`; a stored judgement that overrides a retired rule; `crawl_config_set` while the crawl's rules run; `issues_overview` on an unjudged crawl) | 409 `{error}` | tool error `{error}` |
 | The crawl needs credentials this server does not hold (Phase 27c: after a restart; `crawl_resume`, `crawl_render`, a credential patch to `crawl_config_set`) | 409 `{error, code: "CREDENTIALS_REQUIRED"}` | tool error, same body |
 | `crawl_render` while another crawl or render pass fetches the same site — the same host and port, whoever's crawl it is (Phase 28b; the sentence names the caller's crawl and that host only) | 409 `{error, code: "HOST_BUSY"}` | tool error, same body |
+| `crawl_rules` / `crawl_render` while this server already runs `ARIADNE_API_MAX_RUNS` such passes (Phase 29f) | 503 `{error, code: "SERVER_BUSY", retryAfterSeconds: 30}` + `Retry-After: 30` | tool error, same body |
+| `crawl_rules` / `crawl_render` while the calling tenant already has `ARIADNE_TENANT_MAX_API_RUNS` such passes running on any server (Phase 29f; the sentence names the tenant's own crawl only) | 429 `{error, code: "TENANT_BUSY", retryAfterSeconds: 30}` + `Retry-After: 30` | tool error, same body |
 | A body over the route's cap (64 KiB; 1 MiB on `POST /crawls`, `POST /config/validate`, `POST /crawls/:id/resume`, `POST /crawls/:id/render`, `PATCH /crawls/:id/config`) | 413 `{error}` (no `code`: the transport's own refusal) | n/a (stdio) |
 | A defect of ours | 500 `{error: "internal error", correlationId}` | `{error: "internal error", correlationId}` |
 
@@ -1600,7 +1640,10 @@ Two properties make the double-transport claim below cheap to trust:
 transport's tenant check (HTTP only; stdio fails at boot instead). **Phase 28b adds
 `HOST_BUSY` (409)**: one site is fetched by one crawl or render pass at a time across
 every tenant (hard rule 9), so a synchronous `crawl_render` refuses rather than wait;
-a crawl start waits in the queue instead.
+a crawl start waits in the queue instead. **Phase 29f adds `SERVER_BUSY` (503) and
+`TENANT_BUSY` (429)**, the only codes whose body carries `retryAfterSeconds` (and whose
+HTTP answer carries `Retry-After`): ask again after that many seconds, or — for
+`TENANT_BUSY` — when the named pass of your own ends.
 
 **`code` (Phase 27c, additive).** Every refusal the service raises carries `code` beside
 the sentence: `VALIDATION` (400), `FORBIDDEN` (403), `NOT_FOUND` (404), `CONFLICT` (409)
@@ -1614,7 +1657,7 @@ CREDENTIALS_REQUIRED and writes nothing".
 
 `correlationId` is a UUID; the stack goes to the server log under that id and
 nowhere else (`test/api/mcp.test.ts:2911` "turns an unexpected throw into a tool
-error with a correlation id", `test/api/http.test.ts:2115` "turns an unexpected
+error with a correlation id", `test/api/http.test.ts:2126` "turns an unexpected
 throw into a 500 with a correlation id").
 
 ---
@@ -1967,7 +2010,7 @@ ran, `findingsCount` would sit beside a larger `pagesScanned`, and
 against §2's "empty is never a verdict", which rests entirely on that field.
 Findings rows are left in place and then read exactly as a run that died
 part-way, which §5 already covers. Re-run `crawl_rules` after the resumed crawl
-finishes (`test/api/http.test.ts:1283` "unjudges a crawl it queues, so no
+finishes (`test/api/http.test.ts:1294` "unjudges a crawl it queues, so no
 timestamp outlives the pages it described").
 
 Refusals, each naming which one fired: no such crawl (404); this server already
@@ -2022,11 +2065,11 @@ follows. A caller who wants a crawl dead and not continued uses `crawl_cancel`;
 **Pages waiting on the render pass are NOT resumable work.** `render_pending`
 rows are already-crawled pages the selection promoted and the crawl loop never
 leases them; the refusal names them and points at `crawl_render`
-(`test/api/http.test.ts:1397` "names render_pending rows as the render pass's
+(`test/api/http.test.ts:1408` "names render_pending rows as the render pass's
 work, not a resume's"). Neither are the null `fetch_class` rows of a crawl
 configured with `fetchResources: false` — those carry the operator's decision,
 and a resume would not ask about them
-(`test/api/http.test.ts:1374` "does not read an off switch as resumable work").
+(`test/api/http.test.ts:1385` "does not read an off switch as resumable work").
 
 **The honest race.** The two liveness checks are a snapshot: a lease can expire
 between the count and the enqueue, and a worker this server cannot see can take a
@@ -2037,7 +2080,7 @@ row says something else — the silent no-op hard rule 7 forbids. That narrows t
 double-accept race as far as it goes without a lock (of two callers past the
 guards, only the one whose UPDATE lands first is accepted), and it cannot close
 the window against a process that never touches the status
-(`test/api/http.test.ts:1316` "409s when the crawl's state changes under the
+(`test/api/http.test.ts:1327` "409s when the crawl's state changes under the
 call, rather than queueing anyway").
 
 For the remainder, the guard is not the safety mechanism — `leaseBatch` is.
@@ -2058,7 +2101,7 @@ Proven end to end, not argued: a real fixture crawl killed in the middle of its
 resource pass by stopping the server that ran it, resumed over the wire by a
 different server, reaches the totals of a control crawl that was never killed —
 3 pages, 24 resources seen and weighed, 0 unasked, 23 findings, on both
-(`test/api/http.test.ts:1198` "a killed crawl resumed over the wire reaches the
+(`test/api/http.test.ts:1209` "a killed crawl resumed over the wire reaches the
 totals of a control that was never killed"; the MCP half is
 `test/api/mcp.test.ts:1634` "finishes a crawl a server was killed in the middle
 of, and keeps its earned spacing").
@@ -3029,10 +3072,40 @@ when both counts are 0. `"failed"` is neither "rendered" nor "no render
 needed". `"failed"` takes precedence over `"ran"`; the closed vocabulary is
 `ran`, `none`, `failed`. Read it before quoting any JavaScript finding. Pinned:
 `test/api/mcp.test.ts:1492` "says over the wire whether a render pass ran, not
-just how many pages it left", `test/api/http.test.ts:1775` "serves
+just how many pages it left", `test/api/http.test.ts:1786` "serves
 renderPassEvidence none beside the selection a pass would make",
-`test/rules/render-metrics.test.ts:539` "answers none on a crawl nobody
+`test/rules/render-metrics.test.ts:546` "answers none on a crawl nobody
 rendered, and still reports what a pass would choose".
+
+**`render.coverage.relaunches` (Phase 29f G5, additive; ruleset stays 0.29.0).** How
+many times the last render pass relaunched its browser because a page, context or
+browser close did not finish within 10 s (`crawls.render_relaunches`, migration 0062;
+the engine's `RenderPassSummary.relaunches`; not a key of `crawl_render`'s answer or
+of `crawl_status`). Every relaunch follows at least one page whose `renderError` is
+`"close timeout: …"` (§4.6). 0 on a crawl no pass rendered and on one rendered before
+the column. A pass relaunches at most 3 times; a fourth close timeout, a relaunch whose
+close of the old browser also times out, or a relaunch whose launch fails stops the
+pass: `crawl_render` fails, `renderPassEvidence` reads `"failed"`, and
+`renderLaunchError` is `"the render browser stopped responding to close and could not
+be relaunched (<n> relaunches)"`, with `relaunches` the same `<n>`. When a pass stops,
+renders already under way finish and keep their own rows first, no worker leases
+another page, and a render that finishes after the stop asks for no relaunch; pages
+rendered before it stopped keep their rows, and the pages it had not reached stay
+pending for a later pass. A relaunch asked for before the stop (by a render leased and
+finished before it) may still run, so that its page is recorded honestly; if it fails,
+its failure joins the pass's error. A pass stopped by something else (a defect of ours)
+does not write the relaunch sentence, even when such a relaunch fails after it; the
+failures are reported together. Each pass sets `relaunches` to 0 when it starts (or
+fails to launch) and to its own count when it ends or stops, whatever stopped it, so
+the value never carries an earlier pass's count; if recording that count fails, the
+failure joins the pass's error. A pass whose
+renders all finished but whose browser will not close at the end keeps its rows and
+counts, and fails. A browser whose close times out is killed (its process is ended),
+so a stuck browser does not outlive the pass — except a browser whose process id could
+not be read at launch (no answer within 10 s is a failed launch): that browser is
+closed, bounded, and if the close times out it cannot be killed, and the launch error
+says so. Pinned:
+`test/crawl/render-close-timeout.test.ts`.
 
 ### 4.6 `pages_query` → `{items: PageRow[], nextCursor}`
 
@@ -3069,7 +3142,15 @@ came back as something other than five non-negative integers. The counts are rea
 isolated world of the page since 29d, so a page that overrides `Array.from`,
 `Array.prototype.filter` or the like is measured as it is, rather than failing as
 `navigation error: …`; `RENDER_CAPTURE_VERSION` stays 3, because a page that broke
-nothing measures exactly as before.
+nothing measures exactly as before. **One more from Phase 29f (G5), costing that page and
+never the pass unless it repeats.** `"close timeout: the browser <page|context> did not
+close within <ms> ms"`: the render browser did not finish closing the page, or its
+context, within 10 s (`RENDER_CLOSE_TIMEOUT_MS`). Whatever the page measured is
+discarded and it counts as not rendered; the engine then closes the browser and launches
+a new one, behind the same politeness state (the spacing a host earned is never reset by
+a relaunch), before it renders another page. Two pages whose closes hang together cost
+one relaunch. Relaunches are capped at 3 a pass (`RENDER_MAX_RELAUNCHES`); see
+`render.coverage.relaunches` (§4.5) for the count and what happens past it.
 
 **The last five are the two observations, and they were added to a projection
 this document calls deliberately slim — so the argument, rather than the fact.**
@@ -3872,7 +3953,7 @@ robots.txt answers 502); `test/db/migration-0017.test.ts:259` "clears the
 sentence when the failed crawl is resumed" (the implication over a RESUME, which
 is the one move that changes the status without closing the crawl — the fixture
 holds the robots request so the row is read mid-run);
-`test/api/mcp.test.ts:3191` "clears the failure sentence of the crawl a resume
+`test/api/mcp.test.ts:3216` "clears the failure sentence of the crawl a resume
 accepts" (the same, over the queue's own writer and on the wire);
 `test/api/query.test.ts:4385` "tells a pre-0017 failed
 crawl apart from a crawl that did not fail" (the two nulls, on the wire).
@@ -4067,14 +4148,14 @@ canonicalises under noindex", `test/rules/health-metrics.test.ts:421`
 "partitions every fetched URL over the four columns",
 `test/rules/health-metrics.test.ts:576`
 "buckets the findings the capped run wrote, and no others"; the copy contracts —
-`test/rules/copy.test.ts:1515` "names every column and the population they
-are over", `test/rules/copy.test.ts:1540` "says the counts are the authority, not the
-ratio", `test/rules/copy.test.ts:1557` "grades nothing: no score, no label, no
+`test/rules/copy.test.ts:1519` "names every column and the population they
+are over", `test/rules/copy.test.ts:1544` "says the counts are the authority, not the
+ratio", `test/rules/copy.test.ts:1561` "grades nothing: no score, no label, no
 threshold";
 `test/rules/coverage.test.ts:650` "site.health is filed under the
 engine-coverage check, and CHECK-32 lost no claimant" (the re-file in both
 directions, and CHECK-83 outside the crawl-derived universe);
-`test/fixtures/harness.test.ts:3568` "the health rollup agrees with a
+`test/fixtures/harness.test.ts:3569` "the health rollup agrees with a
 page-by-page recount" — an independent recount in JavaScript over the end-to-end
 fixture crawl.
 
@@ -5135,7 +5216,7 @@ referencing counts summing to the edge table), `test/api/query.test.ts:3293`
 "reads every view through a cursor that can be walked one row at a time",
 `test/api/query.test.ts:3328` "refuses a view, a format or a rule it cannot
 answer", `test/api/query.test.ts:3403` "refuses a crawl holding a retired rule's
-findings BEFORE the header", `test/api/http.test.ts:1991` "tears the response
+findings BEFORE the header", `test/api/http.test.ts:2002` "tears the response
 when a CSV export fails mid-stream, rather than truncating the file";
 `test/api/mcp.test.ts:822` "describes the shape of the CSV it writes, not just
 that it writes one" and `test/api/mcp.test.ts:2884` "streams the resources view

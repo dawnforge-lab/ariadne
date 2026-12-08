@@ -45,11 +45,12 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { jobs } from "../db/schema.js";
 import type { CredentialVault } from "../crawl/credential-vault.js";
-import { assertTenantCap, claimNextJob, finishJob, type ClaimedJob, type JobKind, type JobOutcome } from "./jobs.js";
+import { assertTenantCap, claimNextJob, finishJob, jobError, type ClaimedJob, type JobKind, type JobOutcome } from "./jobs.js";
 import { jobClaimWait, jobDuration, recordPeakRss } from "../ops/metrics.js";
 import { heartbeat, InstanceGoneError } from "./instance.js";
 import { ReaperLoop } from "./reaper-loop.js";
 import { timingWith, type Timing } from "./timing.js";
+import { describeError, detailOf } from "../errors.js";
 
 /** `ARIADNE_TENANT_MAX_RUNNING` when it is not set (R9). */
 export const DEFAULT_TENANT_MAX_RUNNING = 1;
@@ -156,7 +157,7 @@ export class JobRunner {
       // Liveness: only a live instance's jobs count as held (Ruling R10).
       this.beat = setInterval(() => {
         this.beatOnce().catch((error: unknown) => {
-          this.log(`runner ${this.opts.instanceId}: heartbeat failed — ${messageOf(error)}`);
+          this.log(`runner ${this.opts.instanceId}: heartbeat failed — ${detailOf(error)}`);
         });
       }, this.timing.heartbeat);
       this.beat.unref();
@@ -188,7 +189,12 @@ export class JobRunner {
     const mine = this.runningJobIds();
     let held: Set<string>;
     try {
-      held = new Set(await heartbeat(this.db, this.opts.instanceId, [...mine, ...extraJobIds]));
+      held = new Set(
+        await heartbeat(this.db, this.opts.instanceId, [...mine, ...extraJobIds], {
+          warnAfterMs: this.timing.deadAfter / 2,
+          log: this.log,
+        }),
+      );
     } catch (error) {
       if (error instanceof InstanceGoneError) this.instanceGone();
       throw error;
@@ -280,7 +286,7 @@ export class JobRunner {
           ...(this.opts.maxRunningPerTenant === undefined ? {} : { maxRunningPerTenant: this.opts.maxRunningPerTenant }),
         });
       } catch (error) {
-        this.log(`runner ${this.opts.instanceId}: claiming a job failed — ${messageOf(error)}; retrying at the next tick`);
+        this.log(`runner ${this.opts.instanceId}: claiming a job failed — ${detailOf(error)}; retrying at the next tick`);
         return;
       }
       if (job === null) return;
@@ -312,8 +318,12 @@ export class JobRunner {
       outcome = signal.aborted ? "abandoned" : "done";
     } catch (caught) {
       outcome = "failed";
-      error = messageOf(caught);
-      this.log(`runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) failed — ${error}`);
+      error = jobError(describeError(caught));
+      // The operator's line: causes and aggregate members, with stacks.
+      this.log(
+        `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) failed — ` +
+          detailOf(caught),
+      );
     }
     // What it cost, by kind and how it ended: the labels are closed enums.
     jobDuration.observe({ kind: job.kind, outcome }, Number(process.hrtime.bigint() - startedAt) / 1e9);
@@ -323,7 +333,7 @@ export class JobRunner {
     } catch (finishError) {
       this.log(
         `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} (crawl ${job.crawlId}) ended ` +
-          `${outcome} and could not be settled — ${messageOf(finishError)}`,
+          `${outcome} and could not be settled — ${detailOf(finishError)}`,
       );
     }
   }
@@ -338,12 +348,8 @@ export class JobRunner {
     } catch (error) {
       this.log(
         `runner ${this.opts.instanceId}: ${job.kind} job ${job.id} was claimed as the runner stopped ` +
-          `and could not be handed back — ${messageOf(error)}`,
+          `and could not be handed back — ${detailOf(error)}`,
       );
     }
   }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -21,6 +21,8 @@ x-ariadne: &ariadne
     ARIADNE_METRICS_TOKEN: ${ARIADNE_METRICS_TOKEN:?set ARIADNE_METRICS_TOKEN}
     ARIADNE_ALLOWED_DOMAINS: ${ARIADNE_ALLOWED_DOMAINS-}
     ARIADNE_HEAP_MB: ${ARIADNE_HEAP_MB:?set ARIADNE_HEAP_MB}
+    # Main Postgres pool size per process (29f); `:-` also covers an empty value.
+    ARIADNE_DB_POOL_MAX: ${ARIADNE_DB_POOL_MAX:-14}
 
 services:
   postgres:
@@ -54,6 +56,9 @@ services:
       ARIADNE_API_PORT: "8787"
       # A container must bind all interfaces; the publish below is loopback-only.
       ARIADNE_API_HOST: 0.0.0.0
+      # Synchronous crawl_rules / crawl_render caps (29f): per process, per tenant.
+      ARIADNE_API_MAX_RUNS: ${ARIADNE_API_MAX_RUNS:-3}
+      ARIADNE_TENANT_MAX_API_RUNS: ${ARIADNE_TENANT_MAX_API_RUNS:-1}
     ports:
       - "127.0.0.1:${ARIADNE_API_HOST_PORT:-18787}:8787"
     volumes:

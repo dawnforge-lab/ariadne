@@ -78,54 +78,173 @@ export type ImageDimensionLookup = (
 ) => Promise<ReadonlyMap<string, StoredImage>>;
 
 /**
- * Lookups one render may have waiting on the database at once (M2). A page
- * looping `new Image().src = "/x?" + i` pauses one image request per
- * iteration; each would otherwise take a pool connection of the pass.
+ * Lookups one render has on the database at once (M2; 29f G2, Task 11): ONE.
+ * Each lookup is a main-pool checkout, and a render pass is budgeted at one
+ * client per render worker (`RENDER_RUN_PEAK_CLIENTS` = `renderConcurrency`).
+ * At 4, two renders of the 1k gate fixture (four `<img>` each) held eight
+ * clients at once — every one of them a lookup. `perRenderLookup` runs one
+ * call at a time by construction and this pins the value; throughput comes
+ * from batching instead (`IMAGE_LOOKUP_MAX_BATCH`).
  */
-export const IMAGE_LOOKUP_CONCURRENCY = 4;
+export const IMAGE_LOOKUP_CONCURRENCY = 1;
+
+/**
+ * The most URLs one lookup call asks for (29f Task 11, fix round 1). While a
+ * call runs, every URL the page asks for queues; when it ends, the queue is
+ * taken in arrival order, up to this many, as ONE `= any(...)` query. So a
+ * page's images cost a few round trips rather than one each, and a page
+ * looping `new Image().src = "/x?" + i` cannot make one query unbounded.
+ */
+export const IMAGE_LOOKUP_MAX_BATCH = 500;
+
+/**
+ * The most distinct image URLs one render looks up (29f Task 11, fix round 2;
+ * rule 6). What `perRenderLookup` remembers — each URL's answer, and the URLs
+ * waiting for a query — is otherwise as long as the page wants: a page can ask
+ * for any number of images, of any length, from script. 2,000 is twice
+ * `MAX_RENDER_IMAGES` (the `<img>` elements a render examines) and far above
+ * any real page's image requests. A URL past it is never looked up: its
+ * request takes the path of an image with no known size (aborted, never
+ * guessed), so an `<img>` it belongs to is counted `noDimensions` in the
+ * page's image evidence. A render that reaches the cap says so once in the
+ * renderer's log (`perRenderLookup`).
+ */
+export const IMAGE_LOOKUP_MAX_URLS_PER_RENDER = 2_000;
+
+/**
+ * What a lookup still queued when its render ended is settled with: the
+ * render is over, its request was already failed by the shut, and the query
+ * is never run. The renderer's `guard` ignores it once the render is shut —
+ * it is the shut's doing, not a failure. A lookup ASKED FOR after the shut is
+ * refused with it too.
+ */
+export class ImageLookupShutError extends Error {
+  constructor() {
+    super("image dimension lookup: the render ended before this lookup ran");
+    this.name = "ImageLookupShutError";
+  }
+}
+
+/**
+ * A render's lookup (`perRenderLookup`): an `ImageDimensionLookup` plus
+ *
+ * - `shut()`: the render is over. Every URL still queued is settled with
+ *   `ImageLookupShutError` without querying, and any later ask is refused
+ *   with it. Only the one call already running (if any) goes on.
+ * - `idle()`: resolves once no call is running — so no client of this render
+ *   is held or waited for — with the rejections of the calls it waited for.
+ *   After `shut` that is the one call that was running when `shut` was
+ *   called, whether it settled before `idle` was asked or after: its failure
+ *   is OURS and must surface, and the render awaits `idle` after the shut,
+ *   when nothing else would still see it (29f G2, Task 11, fix rounds 1–2).
+ *   It never rejects itself.
+ */
+export interface PerRenderLookup extends ImageDimensionLookup {
+  shut(): void;
+  idle(): Promise<unknown[]>;
+}
+
+/** One queued URL's caller, settled by the call that takes it (or by `shut`). */
+interface QueuedLookup {
+  resolve: (image: StoredImage | undefined) => void;
+  reject: (error: unknown) => void;
+}
 
 /**
  * The per-render face of an `ImageDimensionLookup` (M2): each normalised URL
- * is asked for ONCE per render (a URL asked again shares the first answer),
- * and at most `concurrency` calls wait on `lookup` at a time; the rest queue
- * in arrival order. Built per render and dropped with it, so what it
- * remembers is O(one page's image URLs) (rule 6). A rejection reaches every
- * caller of the URLs in that call: it is ours.
+ * is asked for ONCE per render (a URL asked again shares the first answer);
+ * ONE call waits on `lookup` at a time (`IMAGE_LOOKUP_CONCURRENCY`), and the
+ * URLs asked for while it runs are taken together, in arrival order, by the
+ * next call (at most `IMAGE_LOOKUP_MAX_BATCH`). At most `maxUrls`
+ * (`IMAGE_LOOKUP_MAX_URLS_PER_RENDER`) distinct URLs are looked up; one past
+ * it is answered as having no stored size without a query, so what this
+ * remembers is bounded whatever the page asks for (rule 6). The first time a
+ * render reaches the cap, `log` gets one warning naming the cap — no URL, host
+ * or tenant — so a capped render is visible rather than read as images with
+ * no stored size (29f final review). Built per render and dropped with it.
+ *
+ * A rejection reaches every caller of the URLs in that call: it is ours. It
+ * also ends the lookup's queries: the URLs queued behind it, and any asked
+ * for later, are rejected with the same error rather than sent — the render
+ * is already broken by it (`guard`), and another query would be wasted.
  */
 export function perRenderLookup(
   lookup: ImageDimensionLookup,
-  concurrency: number = IMAGE_LOOKUP_CONCURRENCY,
-): ImageDimensionLookup {
+  log: (line: string) => void,
+  maxUrls: number = IMAGE_LOOKUP_MAX_URLS_PER_RENDER,
+): PerRenderLookup {
+  if (!Number.isInteger(maxUrls) || maxUrls < 1) {
+    throw new RangeError(`perRenderLookup: maxUrls must be an integer ≥ 1, got ${maxUrls}`);
+  }
   const known = new Map<string, Promise<StoredImage | undefined>>();
-  let running = 0;
-  const queued: Array<() => void> = [];
-  const claim = async (): Promise<void> => {
-    if (running < concurrency) {
-      running += 1;
+  /** Asked for and not yet in a call, in arrival order. */
+  const queued = new Map<string, QueuedLookup>();
+  /** The one call on the database, settling to its error or null: what `idle` waits for. */
+  let running: Promise<unknown> | null = null;
+  let closed = false;
+  /** The first call's failure, once one failed: no query is sent after it. */
+  let failed: { error: unknown } | null = null;
+  /**
+   * The call still running when `shut` was called, if any: after the shut no
+   * other call starts, so this is the only one `idle` reports. Kept, not read
+   * from `running`, because it may settle before `idle` is asked — and its
+   * failure must surface then too.
+   */
+  let runningAtShut: Promise<unknown> | null = null;
+  /** Set once this render has warned that it reached `maxUrls`: one line per render. */
+  let capWarned = false;
+
+  const pump = (): void => {
+    if (failed !== null) {
+      for (const waiter of queued.values()) waiter.reject(failed.error);
+      queued.clear();
       return;
     }
-    // Handed over by `free`, still counted in `running`.
-    await new Promise<void>((resolve) => queued.push(resolve));
+    if (running !== null || closed || queued.size === 0) return;
+    const batch = [...queued.entries()].slice(0, IMAGE_LOOKUP_MAX_BATCH);
+    for (const [url] of batch) queued.delete(url);
+    running = (async (): Promise<unknown> => {
+      try {
+        const found = await lookup(batch.map(([url]) => url));
+        for (const [url, waiter] of batch) waiter.resolve(found.get(url));
+        return null;
+      } catch (error) {
+        failed = { error };
+        for (const [, waiter] of batch) waiter.reject(error);
+        return error;
+      } finally {
+        running = null;
+        pump();
+      }
+    })();
   };
-  const free = (): void => {
-    const next = queued.shift();
-    if (next === undefined) running -= 1;
-    else next();
-  };
-  return async (urls) => {
-    const missing = [...new Set(urls)].filter((url) => !known.has(url));
-    if (missing.length > 0) {
-      const call = (async () => {
-        await claim();
-        try {
-          return await lookup(missing);
-        } finally {
-          free();
+
+  const ask = async (urls: readonly string[]): Promise<ReadonlyMap<string, StoredImage>> => {
+    if (closed) throw new ImageLookupShutError();
+    if (failed !== null) throw failed.error;
+    for (const url of new Set(urls)) {
+      if (known.has(url)) continue;
+      // Past the cap: not looked up, so not remembered — answered below as
+      // having no stored size, which is what the render then counts it as.
+      if (known.size >= maxUrls) {
+        if (!capWarned) {
+          capWarned = true;
+          log(
+            `render image lookup: a render asked for more than ${maxUrls} distinct image URLs ` +
+              "(IMAGE_LOOKUP_MAX_URLS_PER_RENDER); the rest are not looked up, and their <img> count as noDimensions",
+          );
         }
-      })();
-      for (const url of missing) known.set(url, call.then((found) => found.get(url)));
+        continue;
+      }
+      known.set(
+        url,
+        new Promise<StoredImage | undefined>((resolve, reject) => {
+          queued.set(url, { resolve, reject });
+        }),
+      );
     }
-    const answers = await Promise.all(urls.map((url) => known.get(url)!));
+    pump();
+    const answers = await Promise.all(urls.map((url) => known.get(url)));
     const found = new Map<string, StoredImage>();
     urls.forEach((url, i) => {
       const image = answers[i];
@@ -133,6 +252,31 @@ export function perRenderLookup(
     });
     return found;
   };
+
+  return Object.assign(ask, {
+    shut: (): void => {
+      if (!closed) runningAtShut = running;
+      closed = true;
+      const error = new ImageLookupShutError();
+      for (const waiter of queued.values()) waiter.reject(error);
+      queued.clear();
+    },
+    idle: async (): Promise<unknown[]> => {
+      if (closed) {
+        // The one call that ran across the shut, settled or not.
+        if (runningAtShut === null) return [];
+        const error = await runningAtShut;
+        return error === null ? [] : [error];
+      }
+      const errors: unknown[] = [];
+      // Looped: before `shut`, a call ending hands the slot to the queue.
+      while (running !== null) {
+        const error = await running;
+        if (error !== null) errors.push(error);
+      }
+      return errors;
+    },
+  });
 }
 
 function isDimension(n: unknown): n is number {
@@ -508,7 +652,9 @@ export interface RenderImages {
   notRequested: number;
   /**
    * Requested, but no size was known for it, so it was aborted as before 29b.
-   * Also an image whose lookup was still running when the page was measured
+   * Also an image past the render's lookup cap
+   * (`IMAGE_LOOKUP_MAX_URLS_PER_RENDER`, never looked up), one whose lookup
+   * was still running when the page was measured
    * (it had no stand-in yet), or whose stand-in had not finished loading (its
    * box was laid out without it): counted here rather than guessed.
    */

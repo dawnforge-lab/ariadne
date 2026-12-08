@@ -31,7 +31,7 @@ import { allFixtures } from "./fixture.js";
 import { CHAIN_LENGTH, startFixtureApp, type FixtureApp } from "./app.js";
 import { startAssetHost, type AssetHost } from "./assets.js";
 import { startOffsiteHost, type OffsiteHost } from "./pages/render-p5.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 
 const TOKEN = "test-token-scope-and-requests-0123456789";
 
@@ -149,7 +149,7 @@ beforeAll(async () => {
   api = createApiServer({
     db,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       token: TOKEN,
       allowedDomains: ["127.0.0.1"],
       // `recheckMinGapMs`: the site serves a 5xx, whose recheck would otherwise

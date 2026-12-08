@@ -25,6 +25,7 @@ import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from "prom
 
 import type { Db } from "../db/client.js";
 import { liveInstanceSql } from "../worker/jobs.js";
+import type { InstanceRole } from "../worker/instance.js";
 import { DEFAULT_TIMING } from "../worker/timing.js";
 
 export const registry = new Registry();
@@ -88,6 +89,43 @@ export const crawlPeakRss = new Gauge({
   help: "This process's peak resident set size, stamped when a crawl job ends.",
   registers: [registry],
 });
+
+/** The main pool of each role registered in this process (one role, one pool). */
+const poolsByRole = new Map<InstanceRole, Db["$pool"]>();
+
+function poolGauge(name: string, help: string, read: (pool: Db["$pool"]) => number): Gauge<"role"> {
+  return new Gauge({
+    name,
+    help,
+    labelNames: ["role"] as const,
+    registers: [registry],
+    // Read at scrape time, so a gauge is never stale.
+    collect() {
+      this.reset();
+      for (const [role, pool] of poolsByRole) this.set({ role }, read(pool));
+    },
+  });
+}
+
+poolGauge("ariadne_db_pool_total", "Connections open on this process's main database pool.", (p) => p.totalCount);
+poolGauge("ariadne_db_pool_idle", "Idle connections on this process's main database pool.", (p) => p.idleCount);
+poolGauge(
+  "ariadne_db_pool_waiting",
+  "Queries waiting for a connection on this process's main database pool.",
+  (p) => p.waitingCount,
+);
+
+/**
+ * Expose this process's main pool as the three `ariadne_db_pool_*` gauges,
+ * labelled by `role` only. Once per process: a second registration of a role
+ * throws rather than silently replacing the pool being reported.
+ */
+export function registerPoolMetrics(db: Db, role: InstanceRole): void {
+  if (poolsByRole.has(role)) {
+    throw new Error(`registerPoolMetrics: the pool gauges for role "${role}" are already registered in this process`);
+  }
+  poolsByRole.set(role, db.$pool);
+}
 
 /** Stamp the peak RSS (`maxRSS` is in KiB). */
 export function recordPeakRss(): void {

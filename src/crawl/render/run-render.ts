@@ -34,10 +34,16 @@
  *     NAVIGATION BUDGET grows with the spacing: `min(120 s, max(configured,
  *     15 s + 30 × the widest spacing in force at the start of the pass))`,
  *     and a profile's own budget (Shopify 60 s) still applies when it is
- *     larger (`renderNavigationBudgetMs`).
+ *     larger (`renderNavigationBudgetMs`). A close that times out (Phase 29f
+ *     G5) is that page's `close timeout:` row, and the worker relaunches the
+ *     browser before it leases again (not once the pass has stopped) — at most
+ *     `RENDER_MAX_RELAUNCHES` times a pass; past that, or when a relaunch
+ *     fails, the pass fails, and when that failure is what stopped it, records
+ *     why in `crawls.render_launch_error`.
  *  4. **Record.** Every render — successful or failed — is written to its page
  *     row and its frontier row is completed in the SAME transaction, then the
- *     pass writes its count to `crawls.render_pass_count` and the gate's state
+ *     pass writes its count to `crawls.render_pass_count` (and its relaunches
+ *     to `crawls.render_relaunches`) and the gate's state
  *     back to `crawls.host_spacing_jsonb` (`RenderThrottleWriter`), so a 429 a
  *     theme asset answered during the render is in the crawl's throttle record
  *     and binds the next pass.
@@ -88,7 +94,10 @@ import { isDeepStrictEqual } from "node:util";
 import { eq, sql } from "drizzle-orm";
 
 import type { Db } from "../../db/client.js";
+import { withLanes } from "../../db/lanes.js";
+import { RENDER_RUN_PEAK_CLIENTS } from "../../db/pool-budget.js";
 import { crawls } from "../../db/schema.js";
+import { describeError } from "../../errors.js";
 import {
   completeUrls,
   frontierCounts,
@@ -102,6 +111,7 @@ import {
   type CredentialShape,
 } from "../credentials.js";
 import {
+  CLOSE_TIMEOUT_PREFIX,
   PageRenderer,
   RENDERER_DEFAULTS,
   writeRenderResult,
@@ -434,6 +444,12 @@ export interface RenderPassSummary {
    * when every spelling was approved.
    */
   unpinnedHosts: UnpinnedHost[];
+  /**
+   * How many times the pass relaunched its browser after a close timed out
+   * (Phase 29f G5; `PageRenderer.relaunches`), at most
+   * `RENDER_MAX_RELAUNCHES`. Also stored as `crawls.render_relaunches`.
+   */
+  relaunches: number;
 }
 
 /**
@@ -459,6 +475,20 @@ export function describeLaunchFailure(
   }
   if (stage === "mkdir") return "the render directory could not be created";
   return "the render browser could not be launched";
+}
+
+/**
+ * The sentence `crawls.render_launch_error` records for a pass whose browser
+ * stopped answering closes and could not be relaunched (Phase 29f G5): over
+ * `RENDER_MAX_RELAUNCHES`, a relaunch whose close of the old browser timed
+ * out, or a relaunch whose launch failed. `relaunches` is how many succeeded.
+ * Classified, as `describeLaunchFailure`: the raw error goes to the caller.
+ */
+export function describeRelaunchFailure(relaunches: number): string {
+  return (
+    "the render browser stopped responding to close and could not be relaunched " +
+    `(${relaunches} relaunches)`
+  );
 }
 
 /**
@@ -539,24 +569,60 @@ export async function refuseLiveCrawl(db: Db, crawlId: string): Promise<Awaited<
 }
 
 /**
+ * How long one image-size lookup query may run (29f Task 11, fix round 1),
+ * lock waits included: a Postgres `statement_timeout`, set for the lookup's
+ * own transaction only. The query is an index probe of at most
+ * `IMAGE_LOOKUP_MAX_BATCH` URLs, so reaching this is a stalled database, not
+ * a slow one. The SERVER cancels the statement, so the transaction rolls back
+ * and the client goes back to the pool — the bound frees the client, it does
+ * not just stop waiting for it. A render waits for at most one such query
+ * after its deadline (`PerRenderLookup.idle`).
+ */
+export const IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS = 5_000;
+
+/**
  * The renderer's image-size lookup over THIS crawl's `resources` (Phase 29b,
  * ruling R5): the rows whose URL is one of `normalisedUrls` and whose size the
  * resource pass read (`width is not null` — `height` is set with it), with
  * their transferred bytes. One query per call, keyed by the table's unique
- * `(crawl_id, url)` index, so the renderer asks per image request and holds
- * nothing crawl-wide (rule 6). A failed query rejects, and the renderer lets
- * that stop the render: it is ours, not the site's.
+ * `(crawl_id, url)` index, so the renderer asks per batch of image requests
+ * and holds nothing crawl-wide (rule 6). The query runs under
+ * `statementTimeoutMs` (`IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS`; a test passes a
+ * short one). A failed query — the timeout included — rejects with a sentence
+ * naming the crawl, and the renderer lets that stop the render: it is ours,
+ * not the site's.
  */
-export function resourceImageLookup(db: Pick<Db, "execute">, crawlId: string): ImageDimensionLookup {
+export function resourceImageLookup(
+  db: Pick<Db, "transaction">,
+  crawlId: string,
+  statementTimeoutMs: number = IMAGE_LOOKUP_STATEMENT_TIMEOUT_MS,
+): ImageDimensionLookup {
+  if (!Number.isInteger(statementTimeoutMs) || statementTimeoutMs < 1) {
+    throw new RangeError(
+      `resourceImageLookup: statementTimeoutMs must be an integer ≥ 1, got ${statementTimeoutMs}`,
+    );
+  }
   return async (normalisedUrls) => {
     const found = new Map<string, StoredImage>();
     if (normalisedUrls.length === 0) return found;
-    const res = await db.execute(sql`
-      select url, width, height, bytes
-      from resources
-      where crawl_id = ${crawlId}
-        and url = any(${sql.param([...normalisedUrls])}::text[])
-        and width is not null`);
+    let res: { rows: unknown[] };
+    try {
+      res = await db.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('statement_timeout', ${String(statementTimeoutMs)}, true)`);
+        return await tx.execute(sql`
+          select url, width, height, bytes
+          from resources
+          where crawl_id = ${crawlId}
+            and url = any(${sql.param([...normalisedUrls])}::text[])
+            and width is not null`);
+      });
+    } catch (error) {
+      throw new Error(
+        `image dimension lookup over crawl ${crawlId}'s resources failed ` +
+          `(${normalisedUrls.length} URL(s), statement timeout ${statementTimeoutMs} ms): ${describeError(error)}`,
+        { cause: error },
+      );
+    }
     for (const row of res.rows as Array<{
       url: string;
       width: number;
@@ -581,7 +647,7 @@ export function resourceImageLookup(db: Pick<Db, "execute">, crawlId: string): I
  * classified `render_error` rather than as a throw at all.
  */
 export async function runRenderPass(
-  db: Db,
+  mainDb: Db,
   crawlId: string,
   cfg: RenderPassConfig,
   opts: RenderPassOptions = {},
@@ -596,6 +662,19 @@ export async function runRenderPass(
       `runRenderPass: renderConcurrency must be an integer ≥ 1, got ${concurrency}`,
     );
   }
+  // The boot pool budget counts a render pass at `RENDER_RUN_PEAK_CLIENTS`
+  // main-pool clients, one per worker; a caller asking for more workers would
+  // outrun it. A defect of the caller, so a `RangeError` like the one above.
+  if (concurrency > RENDER_RUN_PEAK_CLIENTS) {
+    throw new RangeError(
+      `runRenderPass: renderConcurrency ${concurrency} exceeds RENDER_RUN_PEAK_CLIENTS ` +
+        `(${RENDER_RUN_PEAK_CLIENTS}), the render pass's share of the boot pool budget`,
+    );
+  }
+  // THE PASS'S LANES (29f G2): one main-pool client per render worker, its
+  // image-size lookups included (src/db/lanes.ts) — `RENDER_RUN_PEAK_CLIENTS`
+  // at the default concurrency.
+  const db = withLanes(mainDb, concurrency, `render pass of ${crawlId}`);
   // Before anything is selected or launched: credentials the crawl needed and
   // this pass was not given stop it here, with nothing written.
   requireCredentials(crawlId, cfg.siteUrl, cfg.credentialShape, cfg.credentials);
@@ -741,7 +820,7 @@ export async function runRenderPass(
     try {
       await db
         .update(crawls)
-        .set({ renderLaunchError: describeLaunchFailure(error, launchStage) })
+        .set({ renderLaunchError: describeLaunchFailure(error, launchStage), renderRelaunches: 0 })
         .where(eq(crawls.id, crawlId));
     } catch (writeError) {
       // Loud, and the true cause survives: both errors surface together.
@@ -759,14 +838,32 @@ export async function runRenderPass(
   const workerIds: string[] = [];
   const throttle = new RenderThrottleWriter(db, crawlId, hostSpacingJsonb, renderer);
 
+  /** What stopped the pass, if anything did; thrown once the renderer is closed. */
+  let passError: { error: unknown } | null = null;
+  /** Set once this pass's relaunch count is on the crawl (the failed-relaunch write carries it). */
+  let relaunchesRecorded = false;
   try {
-    // The browser is up: clear a reason an earlier pass left. Inside the try so
-    // a failed write still closes the renderer.
-    await db.update(crawls).set({ renderLaunchError: null }).where(eq(crawls.id, crawlId));
+    // The browser is up: clear a reason and a relaunch count an earlier pass
+    // left, so both columns always describe this pass, however it ends.
+    // Inside the try so a failed write still closes the renderer.
+    await db
+      .update(crawls)
+      .set({ renderLaunchError: null, renderRelaunches: 0 })
+      .where(eq(crawls.id, crawlId));
     // STEP 3. `profiled.renderConcurrency` workers, each leasing one URL at a
     // time. One at a time rather than a batch: a batch leased and then rendered serially holds
     // its last URL's lease for the whole batch, and a worker that dies loses
     // the whole batch to a lease expiry instead of one URL.
+    //
+    // ONE WORKER FAILING STOPS THE OTHERS LEASING, AND THE PASS WAITS FOR THEM
+    // (29f G5 fix round 1). A render already in flight finishes and writes its
+    // own honest row before the pass records why it stopped, closes the
+    // browser and rejects — never after, on a browser closed under it, as a
+    // failure that is not the page's. Each in-flight render is bounded by its
+    // deadline and the close bound. One failure is the pass's error; several
+    // distinct ones are thrown together (an AggregateError, the first first),
+    // never one of them only logged.
+    const stopped: Array<{ error: unknown }> = [];
     const workers = Array.from({ length: profiled.renderConcurrency }, (_, i) => {
       const workerId = `render_${crawlId}_${i}`;
       workerIds.push(workerId);
@@ -777,6 +874,7 @@ export async function runRenderPass(
         renderer,
         leaseSeconds,
         opts.signal ?? null,
+        () => stopped.length > 0,
         () => throttle.checkpoint(),
         (result) => {
           if (result.rendered) rendered += 1;
@@ -785,11 +883,45 @@ export async function runRenderPass(
           requests.fromCache += result.cachedResponses;
           requests.unpacedNetwork += result.unpacedNetworkRequests;
         },
-      );
+      ).catch((error: unknown) => {
+        // A failed relaunch is thrown to every worker that asks after it: one error, once.
+        if (!stopped.some((s) => s.error === error)) stopped.push({ error });
+      });
     });
-    try {
-      await Promise.all(workers);
-    } catch (error) {
+    await Promise.all(workers);
+    const stoppedOn = stopped[0];
+    if (stoppedOn !== undefined) {
+      const error =
+        stopped.length === 1
+          ? stoppedOn.error
+          : new AggregateError(
+              stopped.map((s) => s.error),
+              `runRenderPass: ${stopped.length} render workers failed`,
+            );
+      // A BROWSER THAT COULD NOT BE RELAUNCHED (Phase 29f G5) is recorded on
+      // the crawl the way a pass that could not launch is: a classified
+      // sentence `render.coverage` reads as `failed`, with this pass's
+      // relaunch count beside it — but only when that failure is what stopped
+      // the pass. A relaunch that failed after another worker had already
+      // stopped it is a member of the pass's error, not its cause.
+      // The selection's unrendered rows stay pending.
+      if (renderer.isRelaunchFailure(stoppedOn.error)) {
+        try {
+          await db
+            .update(crawls)
+            .set({
+              renderLaunchError: describeRelaunchFailure(renderer.relaunches),
+              renderRelaunches: renderer.relaunches,
+            })
+            .where(eq(crawls.id, crawlId));
+          relaunchesRecorded = true;
+        } catch (writeError) {
+          throw new AggregateError(
+            [error, writeError],
+            "runRenderPass: the render browser could not be relaunched and the failure could not be recorded on the crawl either",
+          );
+        }
+      }
       // The pass is stopping on a defect of ours, but the requests it already
       // made were made: what the site answered them is crawl evidence, and a
       // host it escalated must not be forgotten by the next pass (rule 9). If
@@ -805,19 +937,68 @@ export async function runRenderPass(
       throw error;
     }
     await throttle.final();
-  } finally {
-    await renderer.close();
-    // A graceful shutdown returns its URLs immediately rather than leaving them
-    // unavailable until the lease deadline passes (frontier module header).
-    if (opts.signal?.aborted === true) {
-      for (const workerId of workerIds) await releaseRenderLeases(db, crawlId, workerId);
-    }
+  } catch (error) {
+    passError = { error };
   }
 
-  // STEP 4. The one column this pass persists. Set, not incremented: it is what
+  // The renderer is closed whatever happened. Its close is bounded (Phase 29f
+  // G5): a browser that will not close throws `RenderCloseTimeoutError` — after
+  // the fence is closed and, on a pass that otherwise finished, after step 4,
+  // so the rows it wrote and its counts stand.
+  let closeError: { error: unknown } | null = null;
+  try {
+    await renderer.close();
+  } catch (error) {
+    closeError = { error };
+  }
+  // A graceful shutdown returns its URLs immediately rather than leaving them
+  // unavailable until the lease deadline passes (frontier module header). A
+  // release that fails joins whatever else failed rather than replacing it.
+  let releaseError: { error: unknown } | null = null;
+  if (opts.signal?.aborted === true) {
+    try {
+      for (const workerId of workerIds) await releaseRenderLeases(db, crawlId, workerId);
+    } catch (error) {
+      releaseError = { error };
+    }
+  }
+  if (passError !== null) {
+    // A PASS THAT RELAUNCHED AND THEN FAILED FOR ANOTHER REASON still records
+    // its relaunches (29f final review): the column was set to 0 when the pass
+    // started, and step 4 below is not reached. A failed write joins the pass's
+    // error; it is never dropped.
+    let countError: { error: unknown } | null = null;
+    if (renderer.relaunches > 0 && !relaunchesRecorded) {
+      try {
+        await db.update(crawls).set({ renderRelaunches: renderer.relaunches }).where(eq(crawls.id, crawlId));
+      } catch (error) {
+        countError = { error };
+      }
+    }
+    const after = [closeError, releaseError, countError].flatMap((e) => (e === null ? [] : [e.error]));
+    if (after.length === 0) throw passError.error;
+    throw new AggregateError(
+      [passError.error, ...after],
+      "runRenderPass: the pass failed, and closing the render browser, releasing its leases or recording its relaunch count failed too",
+    );
+  }
+  if (releaseError !== null) {
+    if (closeError === null) throw releaseError.error;
+    throw new AggregateError(
+      [releaseError.error, closeError.error],
+      "runRenderPass: the pass's render leases could not be released and the render browser could not be closed either",
+    );
+  }
+
+  // STEP 4. The columns this pass persists. Set, not incremented: it is what
   // THIS pass rendered, and a re-run re-selects from scratch, so an accumulated
-  // total would count the same page twice and mean nothing.
-  await db.update(crawls).set({ renderPassCount: rendered }).where(eq(crawls.id, crawlId));
+  // total would count the same page twice and mean nothing. The same for its
+  // relaunches (Phase 29f G5).
+  await db
+    .update(crawls)
+    .set({ renderPassCount: rendered, renderRelaunches: renderer.relaunches })
+    .where(eq(crawls.id, crawlId));
+  if (closeError !== null) throw closeError.error;
 
   const after = await frontierCounts(db, crawlId);
   return {
@@ -829,6 +1010,7 @@ export async function runRenderPass(
     elapsedMs: Date.now() - started,
     requests,
     unpinnedHosts: renderer.unpinnedHosts(),
+    relaunches: renderer.relaunches,
   };
 }
 
@@ -1095,11 +1277,16 @@ async function runWorker(
   renderer: PageRenderer,
   leaseSeconds: number,
   signal: AbortSignal | null,
+  /** Another worker failed: finish the render in hand, lease no more. */
+  stop: () => boolean,
   checkpoint: () => Promise<void>,
   onResult: (result: RenderResult) => void,
 ): Promise<void> {
+  // A function, not a property read: the signal is aborted from outside, across
+  // the awaits below, so its state is read afresh each time.
+  const aborted = (): boolean => signal?.aborted === true;
   for (;;) {
-    if (signal?.aborted === true) return;
+    if (aborted() || stop()) return;
 
     const leased = await leaseRenderUrls(
       db,
@@ -1126,5 +1313,16 @@ async function runWorker(
     // The gate's state, on the crawl row, as soon as a render moved it — so a
     // pass that dies before its end keeps every escalation it caused.
     await checkpoint();
+    // A close that timed out (Phase 29f G5): the page's row is written, and the
+    // browser is replaced before this worker leases again. Single-flight, so
+    // workers whose closes hung together share one relaunch. Outside every
+    // transaction: a relaunch holds no database client. NOT ONCE THE PASS HAS
+    // STOPPED (another worker failed, or the pass was aborted): it is about to
+    // close the browser (`PageRenderer.close` closes, or kills, the one this
+    // close timed out on), and a relaunch then could only launch a browser for
+    // nothing — or fail, with an error that is not the pass's.
+    if (result.error?.startsWith(CLOSE_TIMEOUT_PREFIX) === true && !aborted() && !stop()) {
+      await renderer.relaunch();
+    }
   }
 }

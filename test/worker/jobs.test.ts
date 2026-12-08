@@ -47,6 +47,9 @@ import {
 } from "../../src/worker/jobs.js";
 import { JobRunner, parseTenantMaxRunning } from "../../src/worker/runner.js";
 import { heartbeat, registerInstance, stopInstance } from "../../src/worker/instance.js";
+
+/** The slow-beat warning is not what these tests are about: a long window and no log. */
+const QUIET_BEAT = { warnAfterMs: 60_000, log: (_line: string): void => undefined };
 import { DEFAULT_TIMING, timingWith } from "../../src/worker/timing.js";
 
 function databaseUrl(): string {
@@ -340,7 +343,7 @@ describe("instances", () => {
     await db.execute(sql`update instances set heartbeat_at = now() - interval '1 hour' where id = ${instanceId}`);
     await db.execute(sql`update jobs set heartbeat_at = now() - interval '1 hour' where id = ${id}`);
 
-    await heartbeat(db, instanceId, [id]);
+    await heartbeat(db, instanceId, [id], QUIET_BEAT);
     const [after] = await db.select().from(instances).where(eq(instances.id, instanceId));
     const job = await jobRow(id);
     expect(Date.now() - after!.heartbeatAt.getTime()).toBeLessThan(60_000);
@@ -349,7 +352,7 @@ describe("instances", () => {
   });
 
   it("refuses to heartbeat an instance whose row is gone", async () => {
-    await expect(heartbeat(db, `instance_${randomUUID()}`, [])).rejects.toThrow(/no instance/);
+    await expect(heartbeat(db, `instance_${randomUUID()}`, [], QUIET_BEAT)).rejects.toThrow(/no instance/);
   });
 });
 
@@ -449,7 +452,7 @@ describe("liveness decides held (Ruling R10)", () => {
     await stopInstance(db, fresh);
     expect(await queuePositionOf(db, crawlId, deadAfter)).toBeNull();
     expect(await liveJobOf(db, crawlId, deadAfter)).toMatchObject({ status: "queued", pinnedTo: fresh, live: false });
-    await expect(heartbeat(db, fresh, [])).rejects.toThrow(/still running/);
+    await expect(heartbeat(db, fresh, [], QUIET_BEAT)).rejects.toThrow(/still running/);
   });
 
   it("calls an instance silent for longer than deadAfter dead, one inside it live, and a heartbeat revives it", async () => {
@@ -463,7 +466,7 @@ describe("liveness decides held (Ruling R10)", () => {
     await enqueueJob(db, { tenant: LOCAL_TENANT, crawlId: other, kind: "crawl", pinnedTo: recent });
     expect(await queuePositionOf(db, other, deadAfter)).toBe(1);
 
-    await heartbeat(db, silent, []);
+    await heartbeat(db, silent, [], QUIET_BEAT);
     expect(await queuePositionOf(db, crawlId, deadAfter)).toBe(1);
   });
 

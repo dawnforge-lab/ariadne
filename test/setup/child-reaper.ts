@@ -13,7 +13,7 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export const PID_DIR_ENV = "ARIADNE_TEST_PID_DIR";
 const SERVE_PATTERN = "src/worker/serve.ts";
@@ -89,6 +89,20 @@ export function reapAndReport(dir: string): void {
  * the missing directory. `procRoot` is a test seam; the suite passes nothing.
  */
 export function assertNoStrayServe(procRoot = "/proc"): void {
+  const stray = strayServePids(procRoot);
+  if (stray.length > 0) {
+    throw new Error(`${SERVE_PATTERN} still alive after the suite: ${stray.map((pid) => `${pid} [${commandOf(pid)}]`).join("; ")}`);
+  }
+}
+
+/**
+ * The pids `assertNoStrayServe` would name: live node processes of this
+ * checkout running `src/worker/serve.ts`. Exported so a test can ask about ONE
+ * pid of its own mid-run, when another file's real worker may legitimately be
+ * alive (29f finish: CI ran the "merely mentions" test beside such a file).
+ * Throws, as the guard does, on a platform with no procfs.
+ */
+export function strayServePids(procRoot = "/proc"): number[] {
   if (!existsSync(`${procRoot}/self`)) {
     throw new Error(
       `assertNoStrayServe: ${procRoot}/self does not exist, so this platform has no procfs and the ` +
@@ -100,26 +114,32 @@ export function assertNoStrayServe(procRoot = "/proc"): void {
     out = execFileSync("pgrep", ["-f", SERVE_PATTERN], { encoding: "utf8" });
   } catch (err) {
     // pgrep exits 1 when nothing matches; any other failure is a real error.
-    if ((err as { status?: number }).status === 1) return;
+    if ((err as { status?: number }).status === 1) return [];
     throw err;
   }
   const here = process.cwd();
-  const stray = out
+  return out
     .split("\n")
     .filter((l) => l !== "")
     .map(Number)
     .filter((pid) => {
       try {
-        return readlinkSync(`${procRoot}/${pid}/cwd`) === here;
+        if (readlinkSync(`${procRoot}/${pid}/cwd`) !== here) return false;
+        // pgrep -f also matches a shell whose command line merely mentions the path.
+        // A real server is a node executable with the script as one argv entry.
+        if (!basename(readlinkSync(`${procRoot}/${pid}/exe`)).startsWith("node")) return false;
+        return readFileSync(`${procRoot}/${pid}/cmdline`, "utf8")
+          .split("\0")
+          .some((arg) => arg.endsWith(SERVE_PATTERN));
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
         // procfs exists (checked above), so a missing entry is a pid that exited since pgrep.
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+        if (code === "ENOENT") return false;
+        // exe of another user's process is unreadable: not ours, so not a stray of this checkout.
+        if (code === "EACCES") return false;
         throw err;
       }
     });
-  if (stray.length > 0) {
-    throw new Error(`${SERVE_PATTERN} still alive after the suite: ${stray.map((pid) => `${pid} [${commandOf(pid)}]`).join("; ")}`);
-  }
 }
 
 export default function setup(): () => void {

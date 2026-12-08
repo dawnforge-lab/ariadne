@@ -52,6 +52,8 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gt, isNotNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
+import { withLanes } from "../db/lanes.js";
+import { CRAWL_DB_LANES } from "../db/pool-budget.js";
 import { crawls, frontier, jobs, listUrls, sitemapHreflang, sitemapMemberships, sitemapUrls } from "../db/schema.js";
 // Ruleset provenance for the `crawls` row: the registry owns the number, the
 // loop only stamps it.
@@ -937,7 +939,7 @@ export class JobLostError extends ClaimLostError {
  * `signal` (the process shutting down) aborts, which pauses the crawl.
  */
 export async function runCrawl(
-  db: Db,
+  mainDb: Db,
   tenant: TenantId,
   config: CrawlConfig,
   signal?: AbortSignal,
@@ -960,6 +962,10 @@ export async function runCrawl(
   requireCredentials(null, config.siteUrl, config.credentialShape, config.credentials);
 
   const crawlId = `crawl_${randomUUID()}`;
+  // THE RUN'S LANES (29f G2): every statement of this crawl, its handlers'
+  // writes included, takes one of `CRAWL_DB_LANES` main-pool clients, so the
+  // boot budget holds however many fetches are in flight (src/db/lanes.ts).
+  const db = withLanes(mainDb, CRAWL_DB_LANES, `crawl ${crawlId}`);
   await db.insert(crawls).values({
     id: crawlId,
     tenantId: tenant,
@@ -1022,10 +1028,12 @@ export async function runCrawl(
  * degradation in the polite direction, never a fabricated per-host split.
  */
 export async function resumeCrawl(
-  db: Db,
+  mainDb: Db,
   crawlId: string,
   opts: ResumeOpts = {},
 ): Promise<CrawlSummary> {
+  // The run's lanes, as `runCrawl` takes them.
+  const db = withLanes(mainDb, CRAWL_DB_LANES, `crawl ${crawlId}`);
   const rows = await db.select().from(crawls).where(eq(crawls.id, crawlId));
   const row = rows[0];
   if (row === undefined) {

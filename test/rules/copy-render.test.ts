@@ -165,6 +165,23 @@ const CHANGED_SINCE_0_22: Record<string, Partial<Entry>> = {
         "the paginated count and the PDF count are not part of that sum: the paginated pages (pages 2 onwards of a series) are judged pages left out of the duplicate title, meta description and H1 checks only, and the PDF count says how many of the judged URLs are PDFs, which almost no page check reads, so they mostly count as clean.",
       ),
   },
+  // 0.29.0, Phase 29f G5 (no version bump, global constraint): `render.coverage`
+  // gains Browser Relaunches, and a run can stop because its browser could not be relaunched.
+  "render.coverage": {
+    explanation: FIXTURE["render.coverage"]!.explanation
+      .replace(
+        "or the last one could not start (with the reason in Render Launch Error)",
+        "or the last one could not start or had to stop because its browser could not be relaunched (with the reason in Render Launch Error)",
+      )
+      .replace(
+        "whether the selection was truncated, and how many pages rendered or failed.",
+        "whether the selection was truncated, how many pages rendered or failed, and how many times the run relaunched its browser because the browser stopped responding (Browser Relaunches; each relaunch follows a page that failed with a close timeout).",
+      ),
+    howToFix: FIXTURE["render.coverage"]!.howToFix.replace(
+      "If the last run could not start, the pages it selected are still waiting to be rendered: pages an earlier run rendered still count,",
+      "If the last run could not start, or had to stop because its browser could not be relaunched, the pages it selected and did not render are still waiting to be rendered: pages rendered before it stopped and pages an earlier run rendered still count,",
+    ),
+  },
 };
 const expected = (id: string): Entry => ({ ...FIXTURE[id]!, ...CHANGED_SINCE_0_22[id] });
 

@@ -209,7 +209,8 @@ import { checkBearer } from "./auth.js";
 import { DIFF_THRESHOLD_SPECS } from "./crawl-diff.js";
 import { serveOps } from "../ops/serve.js";
 import { parseTenant, type TenantId } from "../tenant.js";
-import { unknownQueryParameterMessage } from "./errors.js";
+import { refusalBody, unknownQueryParameterMessage } from "./errors.js";
+import { detailOf } from "../errors.js";
 import {
   ApiService,
   ServiceError,
@@ -270,6 +271,12 @@ const STATUS_FOR: Record<ServiceErrorCode, number> = {
   // 28a: no tenant named, or a tenant that is not a valid key — both 400.
   TENANT_REQUIRED: 400,
   INVALID_TENANT: 400,
+  // 29f: this process is at its synchronous-run limit (ARIADNE_API_MAX_RUNS) —
+  // the server, not the request, is the reason; `Retry-After` says when.
+  SERVER_BUSY: 503,
+  // 29f: the calling tenant is at its run limit (ARIADNE_TENANT_MAX_API_RUNS):
+  // too many requests of its own; `Retry-After` says when.
+  TENANT_BUSY: 429,
 };
 
 export interface CreateApiServerOpts {
@@ -364,7 +371,7 @@ export function createApiServer({ db, config }: CreateApiServerOpts): ApiServer 
       // The handler's own catch covers everything a request can do; reaching
       // here means the response machinery itself failed. Say so loudly rather
       // than leaving the socket open.
-      log(`api: handler rejected outside the request scope — ${stackOf(error)}`);
+      log(`api: handler rejected outside the request scope — ${detailOf(error)}`);
       if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
       else res.destroy();
     });
@@ -988,7 +995,7 @@ async function handle(
     tenant = tenantOf(req.headers["x-ariadne-tenant"]);
   } catch (error) {
     if (!(error instanceof ServiceError)) throw error;
-    sendJson(res, STATUS_FOR[error.code], { error: error.message, code: error.code });
+    sendRefusal(res, error);
     req.resume();
     return;
   }
@@ -1068,14 +1075,14 @@ async function handle(
     else sendJson(res, reply.status, reply.body);
   } catch (error) {
     if (error instanceof ServiceError) {
-      sendJson(res, STATUS_FOR[error.code], { error: error.message, code: error.code });
+      sendRefusal(res, error);
       return;
     }
     // Everything else is a defect of ours. The caller gets an id; the log gets
     // the stack. Nothing about the inside of this process crosses the wire.
     const correlationId = randomUUID();
     log(
-      `api: 500 ${correlationId} ${method} ${url.pathname} — ${stackOf(error)}`,
+      `api: 500 ${correlationId} ${method} ${url.pathname} — ${detailOf(error)}`,
     );
     sendJson(res, 500, { error: "internal error", correlationId });
   }
@@ -1333,7 +1340,7 @@ async function sendCsv(res: ServerResponse, csv: CsvStream, log: (line: string) 
     res.end();
   } catch (error) {
     const correlationId = randomUUID();
-    log(`api: csv export failed mid-stream ${correlationId} ${csv.view} — ${stackOf(error)}`);
+    log(`api: csv export failed mid-stream ${correlationId} ${csv.view} — ${detailOf(error)}`);
     res.destroy();
   }
 }
@@ -1370,9 +1377,15 @@ function drainOrGone(res: ServerResponse): Promise<boolean> {
   });
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const payload = Buffer.from(`${JSON.stringify(body)}\n`, "utf8");
   res.writeHead(status, {
+    ...extraHeaders,
     "content-type": "application/json; charset=utf-8",
     "content-length": String(payload.length),
     // Crawl status changes under the reader; nothing here is cacheable.
@@ -1381,10 +1394,18 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-/** The log's view of a thrown value: message and stack, never a response's. */
-function stackOf(error: unknown): string {
-  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
-  return String(error);
+/**
+ * A `ServiceError` as the caller reads it: its status, `{error, code}` and —
+ * when the error says when to ask again (`SERVER_BUSY`, `TENANT_BUSY`) —
+ * `retryAfterSeconds` in the body and the same number as `Retry-After`.
+ */
+function sendRefusal(res: ServerResponse, error: ServiceError): void {
+  sendJson(
+    res,
+    STATUS_FOR[error.code],
+    refusalBody(error),
+    error.retryAfterSeconds === undefined ? {} : { "retry-after": String(error.retryAfterSeconds) },
+  );
 }
 
 /** Bound a caller's own path segment before it is echoed in a 404. */

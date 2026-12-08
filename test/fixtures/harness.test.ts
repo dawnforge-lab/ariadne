@@ -3523,6 +3523,7 @@ describe("the fixture site end to end", () => {
       selectionTruncated: false,
       pagesRendered: 195,
       renderFailures: 1,
+      relaunches: 0,
     });
 
     // The metric recomputes the selection from SQL; the pass returned it from

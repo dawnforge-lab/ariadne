@@ -26,6 +26,7 @@ import { crawls } from "../../src/db/schema.js";
 import { closeFetchAgents } from "../../src/crawl/http.js";
 import { runCrawl, type CrawlConfig } from "../../src/crawl/loop.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { recordingDb } from "../helpers/recording-db.js";
 
 /** The message the mocked analyzer throws for the probe URL, and only for it. */
 const POISON = "poisoned analyzer: the probe body blew up";
@@ -144,23 +145,11 @@ describe("known-404 probe containment", () => {
    */
   it("refuses to swallow a probe failure it cannot even record", async () => {
     const poisonedWrite = new Error("poisoned write: the crawls update failed");
-    const poisoned = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop !== "update") return Reflect.get(target, prop, receiver) as unknown;
-        return (table: Parameters<Db["update"]>[0]) => {
-          const builder = target.update(table);
-          return new Proxy(builder, {
-            get(b, p, r) {
-              if (p !== "set") return Reflect.get(b, p, r) as unknown;
-              return (values: Record<string, unknown>) =>
-                values["notfoundProbe"] === undefined
-                  ? b.set(values)
-                  : { where: () => Promise.reject(poisonedWrite) };
-            },
-          });
-        };
-      },
-    }) as Db;
+    // Poisoned at the main pool, which the crawl's own laned Db delegates to
+    // (src/db/lanes.ts): the update that writes the probe's sample is refused.
+    const poisoned = recordingDb(db, (text) => {
+      if (/^update "crawls" set .*"notfound_probe_jsonb"/s.test(text)) throw poisonedWrite;
+    });
 
     const error = await runCrawl(poisoned, LOCAL_TENANT, config()).then(
       () => null,
@@ -175,7 +164,8 @@ describe("known-404 probe containment", () => {
     const errors = (error as AggregateError).errors as unknown[];
     expect(errors).toHaveLength(2);
     expect((errors[0] as Error).message).toBe(POISON);
-    expect(errors[1]).toBe(poisonedWrite);
+    // drizzle's "Failed query" error, carrying the refused write as its cause.
+    expect((errors[1] as Error).cause).toBe(poisonedWrite);
 
     // And the row says failed: a crawl that threw is not a crawl that finished.
     expect(rows.filter((r) => r.status === "failed")).toHaveLength(1);

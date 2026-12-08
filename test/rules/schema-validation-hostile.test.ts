@@ -38,7 +38,7 @@ import { schemaValidationRules } from "../../src/rules/query/schema-validation.j
 import { MAX_PROBLEMS_PER_LIST, blockValidationSchema } from "../../src/rules/schema-org/validate.js";
 import type { QueryRule } from "../../src/rules/registry/types.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { mkDiscovery } from "./mk-discovery.js";
 import { mkPage } from "./mk-page.js";
 
@@ -129,7 +129,7 @@ describe("a hostile structured-data crawl (29d final review, hard rule 6)", () =
     db = createDb(databaseUrl());
     await runMigrations(db);
     exportDir = await mkdtemp(join(tmpdir(), "ariadne-sd-hostile-"));
-    service = new ApiService(db, { credentialKeys: TEST_CREDENTIAL_KEYS, allowedDomains: [], exportDir, log: () => {} });
+    service = new ApiService(db, { credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS, allowedDomains: [], exportDir, log: () => {} });
     await db.insert(crawls).values({
       tenantId: LOCAL_TENANT,
       id: crawlId,

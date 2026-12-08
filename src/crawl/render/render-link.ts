@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 
 import { ServiceError, clip } from "../../api/errors.js";
+import { detailOf } from "../../errors.js";
 import type { Db } from "../../db/client.js";
 import { crawls, pages } from "../../db/schema.js";
 import { ROBOTS_OUTCOMES } from "../discovery.js";
@@ -534,7 +535,7 @@ export function mapRenderPassError(
       const correlationId = randomUUID();
       log(
         `api: render launch ${correlationId} crawl ${crawlId} — ${error.message}: ` +
-          messageOf(error.cause),
+          detailOf(error.cause),
       );
       reason = `${reason}; detail logged under ${correlationId}`;
     }

@@ -77,7 +77,9 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
 import { desc, eq, sql, type SQL } from "drizzle-orm";
+import type pg from "pg";
 import { closeDb, createDb, type Db } from "../src/db/client.js";
+import { CRAWL_DB_LANES, RENDER_RUN_PEAK_CLIENTS, RULES_DB_LANES } from "../src/db/pool-budget.js";
 import { assertHeapCap } from "../src/runtime/heap-cap.js";
 import { CRAWL_DEFAULTS, resumeCrawl, runCrawl, type CrawlSummary } from "../src/crawl/loop.js";
 import { setControlRequest } from "../src/crawl/control.js";
@@ -102,6 +104,7 @@ import { scopeRefusesSql, scopeVerdict, type CrawlScope } from "../src/crawl/url
 import { plantSwitch, siteFixture, startSiteServer } from "../test/gate/site-server.js";
 import { LOCAL_TENANT } from "../src/tenant.js";
 import { deriveChecks, GATE_CLICK_DEPTH_MS, GATE_LINK_DERIVE_MS, TIMED_DERIVED_KEYS } from "./gate-derive-checks.js";
+import { poolPeakVerdict, type PoolPhaseLimit, type PoolPhasePeak } from "./gate-pool-peaks.js";
 
 /** The gate's three numbers. All are the build plan's, not this script's. */
 const GATE_PAGES = 50_000;
@@ -243,6 +246,87 @@ function accessibilityOff(): boolean {
  */
 function stopBeforeRules(): boolean {
   return process.argv.slice(2).includes("--stop-before-rules");
+}
+
+/**
+ * `--pool-peaks` (Phase 29f gate): sample the main pool's busy clients
+ * (`totalCount - idleCount`) every `POOL_SAMPLE_MS` through the crawl, render
+ * and rules phases, count the clients checked out at once from the pool's
+ * `acquire`/`release` events beside it, and fail the run when either peak of a
+ * phase exceeds its lane (src/db/lanes.ts; the counts `assertPoolBudget`
+ * budgets with, src/db/pool-budget.ts). The exact count is gated too because a
+ * 5 ms sampler can miss a short peak. With `--stop-before-rules` the crawl and
+ * render peaks are checked before the run stops. Opt-in: an unflagged run is
+ * the gate every earlier phase ran.
+ */
+function poolPeaksOn(): boolean {
+  return process.argv.slice(2).includes("--pool-peaks");
+}
+
+/** How often `--pool-peaks` samples the main pool: the interval the pinned constants were measured at. */
+const POOL_SAMPLE_MS = 5;
+
+type PoolPhase = "crawl" | "render" | "rules";
+
+/**
+ * Each phase's limit: its run's lanes (29f Task 12, src/db/lanes.ts). The crawl
+ * is laned at `CRAWL_DB_LANES` (the worker job's cap, of which it is the first
+ * link), the render at its `renderConcurrency` — the default here, so
+ * `RENDER_RUN_PEAK_CLIENTS` — and the rules at `RULES_DB_LANES`.
+ */
+const POOL_PHASE_LIMITS: Record<PoolPhase, PoolPhaseLimit> = {
+  crawl: { limit: CRAWL_DB_LANES, constant: "CRAWL_DB_LANES" },
+  render: { limit: RENDER_RUN_PEAK_CLIENTS, constant: "RENDER_RUN_PEAK_CLIENTS" },
+  rules: { limit: RULES_DB_LANES, constant: "RULES_DB_LANES" },
+};
+
+/**
+ * The `--pool-peaks` sampler over the main pool. Samples fall into the phase
+ * set by `phase(name)`; between phases (`phase(null)`) nothing is recorded.
+ */
+function startPoolSampler(pool: pg.Pool): {
+  phase: (name: PoolPhase | null) => void;
+  peaks: () => Record<PoolPhase, PoolPhasePeak>;
+  stop: () => void;
+} {
+  const fresh = (): PoolPhasePeak => ({ sampledPeak: 0, exactPeak: 0, waitingPeak: 0, samples: 0 });
+  const peaks: Record<PoolPhase, PoolPhasePeak> = { crawl: fresh(), render: fresh(), rules: fresh() };
+  let current: PoolPhase | null = null;
+  let checkedOut = 0;
+  const onAcquire = (): void => {
+    checkedOut += 1;
+    if (current !== null) peaks[current].exactPeak = Math.max(peaks[current].exactPeak, checkedOut);
+  };
+  const onRelease = (): void => {
+    checkedOut -= 1;
+  };
+  pool.on("acquire", onAcquire);
+  pool.on("release", onRelease);
+  const sample = (): void => {
+    if (current === null) return;
+    const peak = peaks[current];
+    peak.sampledPeak = Math.max(peak.sampledPeak, pool.totalCount - pool.idleCount);
+    peak.waitingPeak = Math.max(peak.waitingPeak, pool.waitingCount);
+    peak.samples += 1;
+  };
+  const timer = setInterval(sample, POOL_SAMPLE_MS);
+  timer.unref();
+  return {
+    phase: (name) => {
+      sample();
+      current = name;
+      if (name !== null) {
+        peaks[name].exactPeak = Math.max(peaks[name].exactPeak, checkedOut);
+        sample();
+      }
+    },
+    peaks: () => peaks,
+    stop: () => {
+      clearInterval(timer);
+      pool.off("acquire", onAcquire);
+      pool.off("release", onRelease);
+    },
+  };
 }
 
 /**
@@ -915,6 +999,27 @@ async function main(): Promise<number> {
 
   const db = createDb(databaseUrl());
   const sampler = startRssSampler();
+  // Attached before the first query, so the event count starts at zero.
+  const poolSampler = poolPeaksOn() ? startPoolSampler(db.$pool) : null;
+  if (poolSampler !== null) {
+    console.log(line("pool peaks", `on (--pool-peaks: main pool sampled every ${POOL_SAMPLE_MS} ms)`));
+  }
+  /**
+   * `--pool-peaks`: print each phase's main-pool peaks and return one failure
+   * for each peak over its lane, sampled or exact (`poolPeakVerdict`). Empty
+   * without the flag. Called once the run's last phase has ended.
+   */
+  const poolPeakFailures = (ran: readonly PoolPhase[]): string[] => {
+    if (poolSampler === null) return [];
+    const peaks = poolSampler.peaks();
+    const failures: string[] = [];
+    for (const name of ran) {
+      const verdict = poolPeakVerdict(name, peaks[name], POOL_PHASE_LIMITS[name]);
+      console.log(line(`pool ${name}`, verdict.line));
+      failures.push(...verdict.failures);
+    }
+    return failures;
+  };
   const site = reuse === null ? await startSiteServer(pages) : null;
   let siteOpen = site !== null;
   /** The rules run's per-derivation wall times (ms), null until the rules phase ran. */
@@ -1017,6 +1122,7 @@ async function main(): Promise<number> {
       };
 
       sampler.startPhase();
+      poolSampler?.phase("crawl");
       const crawlStartedAt = Date.now();
       const pauseFraction = pauseAtFraction();
       let summary: CrawlSummary;
@@ -1085,6 +1191,7 @@ async function main(): Promise<number> {
       const crawlMs = Date.now() - crawlStartedAt;
       durationsMs.crawl = crawlMs;
       const crawlRss = sampler.endPhase();
+      poolSampler?.phase(null);
       crawlPeakBytes = crawlRss.peakBytes;
       crawlId = summary.crawlId;
 
@@ -1231,6 +1338,7 @@ async function main(): Promise<number> {
 
       const servedBefore = site.served();
       sampler.startPhase({ children: true });
+      poolSampler?.phase("render");
       const renderStartedAt = Date.now();
       // `onRequestBlocked` counts THIRD-PARTY aborts. On this fixture the
       // number is expected to be zero — every URL the pages reference is
@@ -1246,6 +1354,7 @@ async function main(): Promise<number> {
       const renderMs = Date.now() - renderStartedAt;
       durationsMs.render = renderMs;
       const renderRss = sampler.endPhase();
+      poolSampler?.phase(null);
       renderPeakBytes = renderRss.peakBytes;
       const servedAfter = site.served();
 
@@ -1382,6 +1491,13 @@ async function main(): Promise<number> {
 
     reportedCrawlId = crawlId;
     if (stopEarly) {
+      // `--pool-peaks` checks the phases this run had before it stops, so a
+      // stopped run cannot carry a crawl or render peak over its lane unchecked.
+      const peakFailures = poolPeakFailures(renderReport === null ? ["crawl"] : ["crawl", "render"]);
+      if (peakFailures.length > 0) {
+        for (const failure of peakFailures) fail(failure);
+        return 1;
+      }
       console.log("");
       console.log(line("crawl id", crawlId));
       console.log(
@@ -1399,11 +1515,13 @@ async function main(): Promise<number> {
     console.log("");
     console.log("— rules phase —");
     sampler.startPhase();
+    poolSampler?.phase("rules");
     const rulesStartedAt = performance.now();
     const run = await runRules(db, crawlId, registry);
     const rulesMs = performance.now() - rulesStartedAt;
     durationsMs.rules = Math.round(rulesMs);
     const rulesRss = sampler.endPhase();
+    poolSampler?.phase(null);
     rulesPeakBytes = rulesRss.peakBytes;
 
     // The phase boundaries, as the runner walked them. The runner asks the
@@ -1592,6 +1710,8 @@ async function main(): Promise<number> {
     if (missing.length > 0) failures.push(`metric rules that never ran: ${missing.join(", ")}`);
 
     failures.push(...derive.failures);
+    // Only the phases this process ran: a rules-only run has no crawl or render peak.
+    failures.push(...poolPeakFailures(renderReport === null ? ["rules"] : ["crawl", "render", "rules"]));
     for (const warning of warnings) console.warn(`WARN: ${warning}`);
 
     if (failures.length > 0) {
@@ -1637,6 +1757,8 @@ async function main(): Promise<number> {
                 overallBytes: sampler.peakBytes(),
               },
               durationsMs,
+              // Phase 29f: null unless `--pool-peaks`.
+              poolPeaks: poolSampler === null ? null : poolSampler.peaks(),
               // Recorded, not gated (Phase 29b). Null on a run with no render phase.
               render:
                 axe === null
@@ -1664,6 +1786,7 @@ async function main(): Promise<number> {
       }
     }
     sampler.stop();
+    poolSampler?.stop();
     await closeDb(db);
     // The happy path closed the fixture after the render pass — the last phase
     // that is allowed to fetch — and before the rule pass, which is not. This is

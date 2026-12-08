@@ -61,7 +61,7 @@ function titleOf(ruleId: string): string {
 }
 import { RULESET_VERSION } from "../../src/rules/registry/registry.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 import { normalizeUrl } from "../../src/crawl/parse/url-utils.js";
 
@@ -1074,7 +1074,7 @@ beforeAll(async () => {
   api = createApiServer({
     db,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       token: TOKEN,
       // Empty on purpose: this server may not start a crawl, and every query
       // below still answers (the read-only posture).

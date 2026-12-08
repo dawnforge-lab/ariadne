@@ -22,6 +22,8 @@ const FORBIDDEN_CRAWL_KEYS = [
   "request_headers", "requestHeaders",
   "engine_version", "engineVersion",
   "render_launch_error", "renderLaunchError",
+  // 29f G5: served only inside the `render.coverage` value, never as a crawl key.
+  "render_relaunches", "renderRelaunches",
   "credential_generation", "credentialGeneration",
   // 28b T3: engine bookkeeping, never surface (`job` is, and is a block of its own).
   "host_key", "hostKey",

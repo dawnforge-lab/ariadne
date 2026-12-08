@@ -33,7 +33,7 @@ import type { ServiceConfig } from "../../src/api/config.js";
 import { CredentialVault, type CredentialKeys } from "../../src/crawl/credential-vault.js";
 import { mkDiscovery } from "../rules/mk-discovery.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { otherKey, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { otherKey, SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 const TOKEN = "test-token-credentials-restart-0123456789";
@@ -130,7 +130,7 @@ function serviceConfig(): ServiceConfig {
   return {
     allowedDomains: ["127.0.0.1"],
     crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
-    credentialKeys: TEST_CREDENTIAL_KEYS,
+    credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
     exportDir,
     renderDir,
     log: (line) => serverLog.push(line),

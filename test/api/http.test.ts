@@ -36,7 +36,8 @@ import { DEFAULT_THRESHOLDS } from "../../src/rules/judgement.js";
 import { URL_FINDING_CAP } from "../../src/rules/query/crawl-evidence.js";
 import { RENDER_PASS_EVIDENCE } from "../../src/rules/metric/render-metrics.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { recordingDb } from "../helpers/recording-db.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 
 const TOKEN = "test-token-0123456789abcdef";
@@ -200,9 +201,19 @@ async function riggedServer(
         return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       },
     });
+  // And at the main pool, for the statements a run makes: a crawl, a render
+  // pass and a rules run each work on a laned Db of their own over `$pool`
+  // (src/db/lanes.ts, 29f Task 12), which the methods above never see. A
+  // broken `select` / `insert` / `update` / `delete` refuses that kind of
+  // statement there too, plain or in a transaction.
+  const statementKinds = Object.keys(broken).filter((name) => ["select", "insert", "update", "delete"].includes(name));
+  const poolRig = recordingDb(db, (text) => {
+    for (const kind of statementKinds) if (new RegExp(`^\\s*${kind}\\b`, "i").test(text)) broken[kind]!();
+  }).$pool;
   const rigged = new Proxy(db, {
     get(target, prop) {
       if (typeof prop === "string" && prop in broken) return broken[prop];
+      if (prop === "$pool" && statementKinds.length > 0) return poolRig;
       if (prop === "transaction" && Object.keys(broken).length > 0) return brokenIn(target).transaction;
       const value = Reflect.get(target, prop) as unknown;
       const bound =
@@ -223,7 +234,7 @@ async function riggedServer(
   const api = createApiServer({
     db: rigged,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       token: TOKEN,
       allowedDomains: ["127.0.0.1"],
       crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
@@ -420,7 +431,7 @@ beforeAll(async () => {
   api = createApiServer({
     db,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       token: TOKEN,
       allowedDomains: ["127.0.0.1", "*.localhost"],
       // PROCESS TRUST, NOT WIRE TRUST. See the module header.
@@ -441,7 +452,7 @@ beforeAll(async () => {
 
   closedApi = createApiServer({
     db,
-    config: { credentialKeys: TEST_CREDENTIAL_KEYS, token: TOKEN, allowedDomains: [], log: (line) => serverLog.push(line) },
+    config: { credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS, token: TOKEN, allowedDomains: [], log: (line) => serverLog.push(line) },
   });
   const closedBound = await closedApi.listen(0);
   closedBase = `http://127.0.0.1:${closedBound.port}`;
@@ -1052,7 +1063,7 @@ describe("POST /crawls/:id/resume", () => {
     const spare = createApiServer({
       db,
       config: {
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         token: TOKEN,
         allowedDomains: ["127.0.0.1"],
         crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
@@ -1097,7 +1108,7 @@ describe("POST /crawls/:id/resume", () => {
     const spare = createApiServer({
       db: rigged,
       config: {
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         token: TOKEN,
         allowedDomains: ["127.0.0.1"],
         crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
@@ -2137,6 +2148,27 @@ describe("failure containment", () => {
       expect(logged).toContain("boom from /srv/ariadne/internal/secret.ts");
       expect(logged).toContain("at "); // the stack, not just the message
       expect(logged).toContain("/crawls/crawl_anything");
+    } finally {
+      await rig.api.close();
+    }
+  });
+
+  it("prints the cause chain in the 500 log, and keeps it off the wire", async () => {
+    const rig = await riggedServer({
+      select: () => {
+        throw new Error("outer", { cause: new Error("root-secret-cause") });
+      },
+    });
+    try {
+      const res = await call("GET", "/crawls/crawl_anything", { base: rig.base });
+      expect(res.status).toBe(500);
+      expect(res.body["error"]).toBe("internal error");
+      const correlationId = String(res.body["correlationId"]);
+      expect(Object.keys(res.body).sort()).toEqual(["correlationId", "error"]);
+      expect(JSON.stringify(res.body)).not.toContain("root-secret-cause");
+      const logged = rig.log.find((line) => line.includes(correlationId));
+      expect(logged, "no log line carried the correlation id").toBeDefined();
+      expect(logged).toContain("[cause]: Error: root-secret-cause");
     } finally {
       await rig.api.close();
     }

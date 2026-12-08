@@ -231,6 +231,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: true,
       pagesRendered: 1,
       renderFailures: 1,
+      relaunches: 0,
     });
   });
 
@@ -277,6 +278,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: true,
       pagesRendered: 0,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 
@@ -313,6 +315,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: false,
       pagesRendered: 0,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 
@@ -340,6 +343,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: false,
       pagesRendered: 0,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 
@@ -389,6 +393,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: null,
       pagesRendered: 3,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 
@@ -472,6 +477,7 @@ describe("render.coverage against the database", () => {
       renderLaunchError: null,
       pagesRendered: 0,
       renderFailures: 1,
+      relaunches: 0,
     });
   });
 
@@ -503,6 +509,7 @@ describe("render.coverage against the database", () => {
       renderLaunchError: null,
       pagesRendered: 0,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 
@@ -554,6 +561,7 @@ describe("render.coverage against the database", () => {
       selectionTruncated: true,
       pagesRendered: 0,
       renderFailures: 0,
+      relaunches: 0,
     });
   });
 

@@ -58,7 +58,7 @@ import { buildRegistry } from "../../src/rules/index.js";
 import { DEFAULT_THRESHOLDS } from "../../src/rules/judgement.js";
 import { RULESET_VERSION } from "../../src/rules/registry/registry.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
-import { TEST_CREDENTIAL_KEY_ENV, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEY_ENV, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
 import { HEAP_CAP_NODE_FLAG, HEAP_CAP_TEST_ENV } from "../helpers/heap-cap.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
 import { normalizeUrl } from "../../src/crawl/parse/url-utils.js";
@@ -365,7 +365,7 @@ async function riggedServer(broken: Record<string, () => never>): Promise<{
 
   const server = createMcpServer({
     db: rigged,
-    config: { credentialKeys: TEST_CREDENTIAL_KEYS, tenant: LOCAL_TENANT, allowedDomains: ["127.0.0.1"], renderDir, log: (line) => log.push(line) },
+    config: { credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS, tenant: LOCAL_TENANT, allowedDomains: ["127.0.0.1"], renderDir, log: (line) => log.push(line) },
   });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const riggedClient = new Client({ name: "ariadne-test-rigged", version: "0.0.1" });
@@ -458,7 +458,7 @@ beforeAll(async () => {
   mcp = createMcpServer({
     db,
     config: {
-      credentialKeys: TEST_CREDENTIAL_KEYS,
+      credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
       tenant: LOCAL_TENANT, allowedDomains: ["127.0.0.1"],
       // PROCESS TRUST, NOT WIRE TRUST. See the module header.
       crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
@@ -475,7 +475,7 @@ beforeAll(async () => {
 
   closedMcp = createMcpServer({
     db,
-    config: { credentialKeys: TEST_CREDENTIAL_KEYS, tenant: LOCAL_TENANT, allowedDomains: [], exportDir, renderDir, log: (line) => serverLog.push(line) },
+    config: { credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS, tenant: LOCAL_TENANT, allowedDomains: [], exportDir, renderDir, log: (line) => serverLog.push(line) },
   });
   const [closedClientSide, closedServerSide] = InMemoryTransport.createLinkedPair();
   closedClient = new Client({ name: "ariadne-test-closed", version: "0.0.1" });
@@ -1562,7 +1562,7 @@ describe("crawl_resume", () => {
     const server = createMcpServer({
       db,
       config: {
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         tenant: LOCAL_TENANT, allowedDomains: ["127.0.0.1"],
         crawlDefaults: { allowPrivate: true, probeHosts: false, perHostDelayMs: 0 },
         exportDir,
@@ -2624,7 +2624,7 @@ describe("the two transports answer with one shape", () => {
     http = createApiServer({
       db,
       config: {
-        credentialKeys: TEST_CREDENTIAL_KEYS,
+        credentialKeys: TEST_CREDENTIAL_KEYS, maxApiRunsPerTenant: SUITE_TENANT_API_RUNS,
         token: TOKEN,
         allowedDomains: ["127.0.0.1"],
         exportDir,
@@ -2932,6 +2932,31 @@ describe("failure containment", () => {
       expect(logged).toContain("boom from /srv/ariadne/internal/secret.ts");
       expect(logged).toContain("at "); // the stack, not just the message
       expect(logged).toContain("crawl_status");
+    } finally {
+      await rig.client.close();
+      await rig.mcp.close();
+    }
+  });
+
+  // The MCP-transport counterpart of http.test.ts's "prints the cause chain in
+  // the 500 log": a stack alone drops `[cause]`, and drizzle hides the pg
+  // error there.
+  it("prints the cause chain in the internal-error log, and keeps it out of the tool result", async () => {
+    const rig = await riggedServer({
+      select: () => {
+        throw new Error("outer", { cause: new Error("root") });
+      },
+    });
+    try {
+      const answer = await callWith(rig.client, "crawl_status", { crawlId: "crawl_anything" });
+      expect(answer.isError).toBe(true);
+      expect(Object.keys(answer.body).sort()).toEqual(["correlationId", "error"]);
+      expect(answer.body["error"]).toBe("internal error");
+      expect(answer.text).not.toContain("root");
+      const correlationId = String(answer.body["correlationId"]);
+      const logged = rig.log.find((line) => line.includes(correlationId));
+      expect(logged, "no log line carried the correlation id").toBeDefined();
+      expect(logged).toContain("[cause]: Error: root");
     } finally {
       await rig.client.close();
       await rig.mcp.close();
