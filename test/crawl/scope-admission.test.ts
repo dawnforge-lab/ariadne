@@ -32,6 +32,7 @@ import {
 import { RULESET_VERSION } from "../../src/rules/registry/registry.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
+import { earlierCrawlIds } from "../helpers/earlier-crawls.js";
 
 function databaseUrl(): string {
   const url = process.env.DATABASE_URL;
@@ -58,6 +59,8 @@ let base: string;
 /** Every path the fixture was asked for, robots.txt and the 404 probe included. */
 let requested: string[] = [];
 const createdCrawls: string[] = [];
+// Crawls in the table before this file started: an earlier run's, on a recycled port.
+let earlier: ReadonlySet<string>;
 
 /** Paths that hang until a test releases them (the resume tests' pause point). */
 const heldPaths = new Set<string>();
@@ -223,6 +226,7 @@ async function crawlRow(id: string) {
 beforeAll(async () => {
   db = createDb(databaseUrl());
   await runMigrations(db);
+  earlier = await earlierCrawlIds(db);
   server = site();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -386,7 +390,7 @@ describe("the re-filter on resume", () => {
         .select({ id: crawls.id })
         .from(crawls)
         .where(eq(crawls.siteUrl, `${base}/res/`));
-      const fresh = rows.filter((r) => !createdCrawls.includes(r.id));
+      const fresh = rows.filter((r) => !createdCrawls.includes(r.id) && !earlier.has(r.id));
       if (fresh.length === 1) id = fresh[0]!.id;
       return id !== "";
     });
@@ -689,7 +693,7 @@ describe("the re-filter on resume, widening", () => {
         .select({ id: crawls.id })
         .from(crawls)
         .where(eq(crawls.siteUrl, `${base}/wid/`));
-      const fresh = rows.filter((r) => !createdCrawls.includes(r.id));
+      const fresh = rows.filter((r) => !createdCrawls.includes(r.id) && !earlier.has(r.id));
       if (fresh.length === 1) id = fresh[0]!.id;
       return id !== "";
     });

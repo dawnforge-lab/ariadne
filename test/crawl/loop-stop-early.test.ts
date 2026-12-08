@@ -42,6 +42,7 @@ import { hreflangRules } from "../../src/rules/query/hreflang.js";
 import type { Finding } from "../../src/rules/registry/types.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { SUITE_TENANT_API_RUNS, TEST_CREDENTIAL_KEYS } from "../helpers/credential-keys.js";
+import { earlierCrawlIds } from "../helpers/earlier-crawls.js";
 
 /** The spec's stop target: one poll interval, plus one second for the close. */
 const STOP_TARGET_MS = CONTROL_POLL_MS + 1_000;
@@ -75,6 +76,8 @@ async function until(
 
 let db: Db;
 const createdCrawls: string[] = [];
+// Crawls in the table before this file started: an earlier run's, on a recycled port.
+let earlier: ReadonlySet<string>;
 const servers: Server[] = [];
 /** Responses a fixture is still holding, destroyed at teardown. */
 const held = new Set<ServerResponse>();
@@ -190,6 +193,7 @@ let hreflangSlow = false;
 beforeAll(async () => {
   db = createDb(databaseUrl());
   await runMigrations(db);
+  earlier = await earlierCrawlIds(db);
 
   probeSite = await site((req, res) => {
     if (path(req) === "/robots.txt") return robots(res, []);
@@ -297,7 +301,7 @@ async function newCrawlOf(siteUrl: string): Promise<string> {
   let id: string | null = null;
   await until(`a new crawl row for ${siteUrl}`, async () => {
     const rows = await db.select({ id: crawls.id }).from(crawls).where(eq(crawls.siteUrl, siteUrl));
-    const fresh = rows.filter((r) => !createdCrawls.includes(r.id));
+    const fresh = rows.filter((r) => !createdCrawls.includes(r.id) && !earlier.has(r.id));
     if (fresh.length > 1) throw new Error(`two new crawls of ${siteUrl} at once`);
     id = fresh[0]?.id ?? null;
     return id !== null;
