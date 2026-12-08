@@ -221,7 +221,12 @@ async function takeTenantApiRunLock(tx: Writer, tenant: TenantId): Promise<void>
  * running — `render` or `rules` jobs pinned to an API process (any of them)
  * whose holder is live (`liveHolderSql`): a crashed process's pass does not
  * lock its tenant out until a reaper runs. `self`, the job the caller has just
- * inserted in this transaction, is not counted. Called under
+ * inserted in this transaction, is not counted. A crawl's chained render and
+ * rules links count too when the process runs crawls itself (`crawlRunner:
+ * "in-process"`, as `mcp:serve` does): they are pinned to it and use the same
+ * pool the cap protects, so a call made while one runs is refused (owner,
+ * 2026-12-08). `api:serve` leaves chains to the workers, unpinned and
+ * uncounted. Called under
  * `takeTenantApiRunLock`. The sentence names the tenant's own oldest running
  * pass — the count reads that tenant's rows only — never another tenant's.
  */

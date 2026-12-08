@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { and, eq } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { closeDb, createDb, type Db } from "../../src/db/client.js";
 import { runMigrations } from "../../src/db/migrate.js";
 import { crawls, frontier, links, pages, sitemapHreflang, sitemapMemberships, sitemapUrls } from "../../src/db/schema.js";
@@ -21,6 +21,7 @@ import { robotsRules } from "../../src/rules/query/robots.js";
 import { linkGraphRules } from "../../src/rules/query/link-graph.js";
 import type { HostSpacingEntry, StoredHostSpacing } from "../../src/crawl/politeness.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { earlierCrawlIds } from "../helpers/earlier-crawls.js";
 
 /**
  * One host's 24a entry in `crawls.host_spacing_jsonb`. Every write a run makes
@@ -209,6 +210,8 @@ async function listen(server: Server): Promise<string> {
 
 let db: Db;
 const createdCrawls: string[] = [];
+// Crawls in the table before this file started: an earlier run's, on a recycled port.
+let earlier: ReadonlySet<string>;
 
 async function crawl(config: CrawlConfig, signal?: AbortSignal, testHooks?: LoopTestHooks) {
   const summary = await runCrawl(db, LOCAL_TENANT, config, signal, testHooks);
@@ -225,7 +228,7 @@ beforeAll(async () => {
       // enqueue and the writer's page insert both violate a foreign key.
       await db
         .delete(crawls)
-        .where(and(eq(crawls.siteUrl, base), eq(crawls.status, "running")));
+        .where(and(eq(crawls.siteUrl, base), eq(crawls.status, "running"), notInArray(crawls.id, [...earlier])));
     }
     if (path === "/robots.txt") {
       res.setHeader("content-type", "text/plain");
@@ -508,6 +511,7 @@ beforeAll(async () => {
 
   db = createDb(databaseUrl());
   await runMigrations(db);
+  earlier = await earlierCrawlIds(db);
 });
 
 afterAll(async () => {

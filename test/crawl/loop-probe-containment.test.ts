@@ -26,6 +26,7 @@ import { crawls } from "../../src/db/schema.js";
 import { closeFetchAgents } from "../../src/crawl/http.js";
 import { runCrawl, type CrawlConfig } from "../../src/crawl/loop.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
+import { earlierCrawlIds } from "../helpers/earlier-crawls.js";
 import { recordingDb } from "../helpers/recording-db.js";
 
 /** The message the mocked analyzer throws for the probe URL, and only for it. */
@@ -61,6 +62,8 @@ let base: string;
 
 let db: Db;
 const createdCrawls: string[] = [];
+// Crawls in the table before this file started: an earlier run's, on a recycled port.
+let earlier: ReadonlySet<string>;
 
 async function listen(server: Server): Promise<string> {
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -105,6 +108,7 @@ beforeAll(async () => {
 
   db = createDb(databaseUrl());
   await runMigrations(db);
+  earlier = await earlierCrawlIds(db);
 });
 
 afterAll(async () => {
@@ -157,7 +161,7 @@ describe("known-404 probe containment", () => {
     );
     // No summary comes back, so the row is found by what it is: this site's
     // crawl that ended `failed`.
-    const rows = await db.select().from(crawls).where(eq(crawls.siteUrl, base));
+    const rows = (await db.select().from(crawls).where(eq(crawls.siteUrl, base))).filter((r) => !earlier.has(r.id));
     for (const row of rows) if (!createdCrawls.includes(row.id)) createdCrawls.push(row.id);
 
     expect(error).toBeInstanceOf(AggregateError);

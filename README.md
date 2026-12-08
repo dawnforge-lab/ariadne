@@ -71,7 +71,8 @@ saturated main pool cannot make a live process look dead, and `api:serve` and
 `worker:serve` also open the scheduler's own session: up to `ARIADNE_DB_POOL_MAX` + 2
 connections for those, + 1 for `mcp:serve`. Size Postgres `max_connections` for the sum.
 `ARIADNE_API_MAX_RUNS` and `ARIADNE_TENANT_MAX_API_RUNS` cap synchronous `crawl_rules` /
-`crawl_render` passes per process and per tenant. Boot refuses a pool the runs cannot fit
+`crawl_render` passes per process and per tenant; under `mcp:serve`, which runs crawls
+itself, a crawl's chained render and rules count toward the tenant's limit too. Boot refuses a pool the runs cannot fit
 (4 clients per run, 2 reserved): `ARIADNE_API_MAX_RUNS` × 4 + 2 and
 `ARIADNE_WORKER_CONCURRENCY` × 4 + 2 must each be ≤ `ARIADNE_DB_POOL_MAX`, so a worker at
 concurrency 4 or more needs the pool raised (`docs/deploy.md`).

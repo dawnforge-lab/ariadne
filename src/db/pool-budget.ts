@@ -37,7 +37,9 @@ export function parseApiMaxRuns(raw: string | undefined): number {
 /**
  * `ARIADNE_TENANT_MAX_API_RUNS`: how many synchronous `crawl_rules` /
  * `crawl_render` passes one tenant may have running at once across every API
- * process over the database; one more is refused `TENANT_BUSY` (429). Unset is
+ * process over the database; one more is refused `TENANT_BUSY` (429). A process
+ * that runs crawls itself (`mcp:serve`) counts its crawls' chained render and
+ * rules links as well (`refuseBusyTenant`, src/worker/jobs.ts). Unset is
  * the default, 1; anything else as `parseDbPoolMax` reads it, refused naming
  * the variable.
  */

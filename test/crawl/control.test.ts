@@ -28,6 +28,7 @@ import { allFixtures } from "../fixtures/fixture.js";
 import { startOffsiteHost, type OffsiteHost } from "../fixtures/pages/render-p5.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
+import { earlierCrawlIds } from "../helpers/earlier-crawls.js";
 
 describe("control readers", () => {
   it("readControlRequest passes null and the two requests, refuses anything else naming the crawl", () => {
@@ -68,17 +69,19 @@ async function until(what: string, predicate: () => Promise<boolean> | boolean, 
 
 let db: Db;
 const createdCrawls: string[] = [];
+// Crawls in the table before this file started: an earlier run's, on a recycled port.
+let earlier: ReadonlySet<string>;
 
 /**
  * The id of the crawl of `siteUrl` this test just started, read off the table
  * because `runCrawl` has not returned yet: the one row for that site this file
- * has not already recorded.
+ * has not already recorded and that was not there before the file started.
  */
 async function newCrawlOf(siteUrl: string): Promise<string> {
   let id: string | null = null;
   await until(`a new crawl row for ${siteUrl}`, async () => {
     const rows = await db.select({ id: crawls.id }).from(crawls).where(eq(crawls.siteUrl, siteUrl));
-    const fresh = rows.filter((r) => !createdCrawls.includes(r.id));
+    const fresh = rows.filter((r) => !createdCrawls.includes(r.id) && !earlier.has(r.id));
     if (fresh.length > 1) throw new Error(`two new crawls of ${siteUrl} at once`);
     id = fresh[0]?.id ?? null;
     return id !== null;
@@ -258,6 +261,7 @@ async function listen(server: Server): Promise<string> {
 beforeAll(async () => {
   db = createDb(databaseUrl());
   await runMigrations(db);
+  earlier = await earlierCrawlIds(db);
   stallServer = stallSite();
   stallBase = await listen(stallServer);
   imageServer = imageSite();
