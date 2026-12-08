@@ -1935,7 +1935,7 @@ body to POST /crawls, and accepts 900 KiB carrying 10,000 URLs",
 quotes no secret, on both transports" and `test/api/scope-start.test.ts:447` "accepts
 a valid set and shows no value in crawl_status, effective, crawl_config_get, the row
 or the log". The crawl side: `test/crawl/list-mode.test.ts:181` "fetches every listed
-URL at depth 0 and follows redirects but no link", `test/crawl/scope-admission.test.ts:245`
+URL at depth 0 and follows redirects but no link", `test/crawl/scope-admission.test.ts:249`
 "writes an excluded row for a URL an exclude pattern matches, never requests it, and
 stamps excluded_dropped 0", `test/crawl/credentials.test.ts:424` "sends none of them to
 another host: a resource, its robots.txt, a legacy host's probe, a redirect hop", and
@@ -1970,7 +1970,7 @@ above the crawl's base is a finding — a host refused us and the engine backed 
 at 8s. Until Phase 12 it did not: the gate came up at the configured floor and
 the first spacing write put that floor back over the evidence, which made the
 regression invisible from `crawl_status` as well as rude to the site
-(`test/crawl/loop.test.ts:1591` "resumes at the spacing the crawl earned, not the
+(`test/crawl/loop.test.ts:1595` "resumes at the spacing the crawl earned, not the
 one it was configured with").
 
 Two things that column is not, because a reader will otherwise assume both:
@@ -2040,9 +2040,9 @@ CREDENTIALS_REQUIRED and writes nothing; resumed with them, it finishes",
 `test/api/credentials-restart.test.ts:632` "a maximal credential set is re-supplied
 over HTTP after a restart (1 MiB cap); a 64 KiB route still 413s",
 `test/api/credentials-restart.test.ts:667` "a refused render leaves the stored
-credentials as they were", `test/crawl/scope-admission.test.ts:376` "re-files pending
+credentials as they were", `test/crawl/scope-admission.test.ts:380` "re-files pending
 URLs a changed scope refuses as excluded rows before any lease, leaving fetched ones
-alone" and `test/crawl/scope-admission.test.ts:681` "re-admits an excluded URL the
+alone" and `test/crawl/scope-admission.test.ts:685` "re-admits an excluded URL the
 cleared scope admits, and fetches it to an ok row".
 
 **A `paused` crawl is always resumable, and a `cancelled` one never is** (Phase 27b
