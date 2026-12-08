@@ -905,6 +905,7 @@ export async function runRenderPass(
       // the pass. A relaunch that failed after another worker had already
       // stopped it is a member of the pass's error, not its cause.
       // The selection's unrendered rows stay pending.
+      let recordError: { error: unknown } | null = null;
       if (renderer.isRelaunchFailure(stoppedOn.error)) {
         try {
           await db
@@ -916,25 +917,38 @@ export async function runRenderPass(
             .where(eq(crawls.id, crawlId));
           relaunchesRecorded = true;
         } catch (writeError) {
-          throw new AggregateError(
-            [error, writeError],
-            "runRenderPass: the render browser could not be relaunched and the failure could not be recorded on the crawl either",
-          );
+          recordError = { error: writeError };
         }
       }
       // The pass is stopping on a defect of ours, but the requests it already
       // made were made: what the site answered them is crawl evidence, and a
-      // host it escalated must not be forgotten by the next pass (rule 9). If
-      // that write fails too, both errors surface.
+      // host it escalated must not be forgotten by the next pass (rule 9).
+      // Written even when the failure write above was refused (29f follow-up):
+      // that refusal is no reason to lose this record too. Every write that
+      // fails surfaces beside the pass's error.
+      let throttleError: { error: unknown } | null = null;
       try {
         await throttle.final();
       } catch (writeError) {
+        throttleError = { error: writeError };
+      }
+      if (recordError === null && throttleError === null) throw error;
+      if (throttleError === null) {
         throw new AggregateError(
-          [error, writeError],
+          [error, recordError!.error],
+          "runRenderPass: the render browser could not be relaunched and the failure could not be recorded on the crawl either",
+        );
+      }
+      if (recordError === null) {
+        throw new AggregateError(
+          [error, throttleError.error],
           "runRenderPass: the pass failed and its throttle record could not be written either",
         );
       }
-      throw error;
+      throw new AggregateError(
+        [error, recordError.error, throttleError.error],
+        "runRenderPass: the render browser could not be relaunched, and neither the failure nor the pass's throttle record could be written",
+      );
     }
     await throttle.final();
   } catch (error) {

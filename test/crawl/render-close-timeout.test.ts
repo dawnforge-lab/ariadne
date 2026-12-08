@@ -23,7 +23,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 
 import { closeDb, createDb, type Db } from "../../src/db/client.js";
@@ -44,6 +44,7 @@ import { runRenderPass } from "../../src/crawl/render/run-render.js";
 import { RENDER_PASS_EVIDENCE, renderMetrics } from "../../src/rules/metric/render-metrics.js";
 import { LOCAL_TENANT } from "../../src/tenant.js";
 import { hostKeyOf } from "../../src/crawl/host-key.js";
+import type { HostSpacingEntry } from "../../src/crawl/politeness.js";
 import { recordingDb } from "../helpers/recording-db.js";
 
 /** A hung close must fail the test, not hang the suite. */
@@ -733,6 +734,87 @@ describe("runRenderPass with a browser that stops closing (29f G5)", () => {
       expect(aggregate.errors[0]).toBe(broken);
       expect((aggregate.errors[1] as Error).cause).toBe(refused);
       expect((await crawlRow(crawlId)).renderRelaunches).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "a relaunch failure that cannot be recorded on the crawl still writes the pass's throttle record",
+    async () => {
+      // 29f follow-up: the refused failure write used to throw at once, so the
+      // throttle record the pass had earned was never written (rule 9).
+      const spins = ["/spin/1", "/spin/2", "/spin/3", "/spin/4"];
+      const crawlId = await newCrawl(spins);
+      const host = new URL(site.base).host;
+      // A stored record, so the pass keeps one (a crawl without one has nothing to write).
+      const seeded: HostSpacingEntry = {
+        spacingMs: 0,
+        baseMs: 0,
+        responses429: 0,
+        retryAfterSeen: 0,
+        escalations: 0,
+        recoveries: 0,
+        recoveryLocked: false,
+        peakSpacingMs: 0,
+      };
+      await db
+        .update(crawls)
+        .set({ hostSpacingMs: 0, hostSpacingJsonb: { [host]: seeded } })
+        .where(eq(crawls.id, crawlId));
+      const refused = new Error("injected: the relaunch-failure write is refused");
+      const statements: string[] = [];
+      let launchErrorWrites = 0;
+      let refusedAt = -1;
+      const rigged = recordingDb(db, (text) => {
+        statements.push(text);
+        // The first such write clears the columns as the pass starts; the second records the failure.
+        // drizzle writes the columns in table order, not in the order `set` names them.
+        if (/^update "crawls" set "render_relaunches" = \$1, "render_launch_error" = \$2 where/.test(text)) {
+          launchErrorWrites += 1;
+          if (launchErrorWrites === 2) {
+            refusedAt = statements.length - 1;
+            throw refused;
+          }
+        }
+      });
+      // A throttle change the per-render checkpoint has not written: one 429
+      // counted without the spacing moving, which only `final()` persists.
+      // The spin pages make no such answer, so the snapshot reports one.
+      const snapshotOf = PageRenderer.prototype.throttleSnapshot;
+      const spy = vi.spyOn(PageRenderer.prototype, "throttleSnapshot").mockImplementation(function (this: PageRenderer) {
+        const snapshot = snapshotOf.call(this);
+        const entry = snapshot[host]!;
+        return { ...snapshot, [host]: { ...entry, responses429: entry.responses429 + 1 } };
+      });
+      let error: unknown;
+      try {
+        error = await runRenderPass(
+          rigged,
+          crawlId,
+          passConfig({ hangClose: (what) => what === "context" }, { renderConcurrency: 1 }),
+        ).then(
+          () => null,
+          (e: unknown) => e,
+        );
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(error).toBeInstanceOf(AggregateError);
+      const aggregate = error as AggregateError;
+      expect(aggregate.message).toBe(
+        "runRenderPass: the render browser could not be relaunched and the failure could not be recorded on the crawl either",
+      );
+      expect(aggregate.errors).toHaveLength(2);
+      expect(aggregate.errors[0]).toBeInstanceOf(RenderRelaunchLimitError);
+      expect((aggregate.errors[1] as Error).cause).toBe(refused);
+      const throttleAt = statements.findIndex((text) => /update crawls set\s+host_spacing_jsonb/.test(text));
+      expect(refusedAt).toBeGreaterThan(-1);
+      expect(throttleAt).toBeGreaterThan(refusedAt);
+      const [row] = await db.select({ hostSpacingJsonb: crawls.hostSpacingJsonb }).from(crawls).where(eq(crawls.id, crawlId));
+      expect((row!.hostSpacingJsonb as Record<string, HostSpacingEntry>)[host]!.responses429).toBe(1);
+      // The count still reaches the crawl through the failed pass's own write.
+      expect((await crawlRow(crawlId)).renderRelaunches).toBe(RENDER_MAX_RELAUNCHES);
     },
     TEST_TIMEOUT_MS,
   );
